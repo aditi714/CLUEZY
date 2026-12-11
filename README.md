@@ -65,19 +65,37 @@ By marrying a high-performance **Large Language Model (Groq / GPT-OSS 120B)** wi
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <h3>🎙️ Floating & Hands-Free Voice Mode</h3>
+      <ul>
+        <li><strong>Always-on-Top PiP Panel:</strong> Uses Document Picture-in-Picture (with an in-page dock fallback) so CLUEZY stays visible while you switch tabs or desktop apps.</li>
+        <li><strong>Structured Turn Cards:</strong> Concise spoken replies (<code>TurnPresentation</code>) paired with tickable checklists, copyable commands, and quick-reply fuzzy matching.</li>
+        <li><strong>Bilingual Web Speech:</strong> Supports English (<code>en-IN</code>) and Hindi (<code>hi-IN</code>) with voice commands (<code>"read the steps"</code>, <code>"repeat"</code>, <code>"stop"</code>).</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🖥️ Vision Screenshots & Live Screen Assist</h3>
+      <ul>
+        <li><strong>On-Demand Share Screenshot:</strong> Captures one frame via <code>getDisplayMedia()</code>, stops capture immediately, previews for approval (Analyze / Discard), and sends real image bytes to <strong>Groq <code>qwen/qwen3.8-27b</code></strong>.</li>
+        <li><strong>Live Screen Assist:</strong> Continuous 1 FPS live screen sharing across apps that detects what changed (<em>"What changed?"</em>, <em>"Did that fix it?"</em>) using <strong>Groq Vision primary</strong> with automatic <strong>Gemini Live</strong> ephemeral-token fallback.</li>
+        <li><strong>Upload Fallback:</strong> Supports direct screenshot uploads in both floating mode and the chat paperclip composer.</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <h3>🛡️ Dual-Tier Security & Auth</h3>
       <ul>
         <li><strong>Supabase Auth (ES256 JWKS):</strong> Full persistence, investigation histories, and user workspaces.</li>
         <li><strong>Ephemeral Anonymous Sessions:</strong> Zero-barrier instant access with daily token rate limiting (<code>clz_...</code>).</li>
-        <li><strong>Strict CORS & Headers:</strong> Built-in CSP, X-Frame-Options, and environment segregation.</li>
+        <li><strong>Server-Side Credentials & Policies:</strong> API keys stay server-side; strict CSP, <code>Permissions-Policy</code> (<code>microphone</code>, <code>display-capture</code>), and scoped payload caps.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>📱 Responsive Mobile First UI</h3>
+      <h3>📱 Redesigned Light UI & Resilience</h3>
       <ul>
-        <li><strong>Adaptive Layouts:</strong> Dynamic <code>100dvh</code> viewport handling for mobile, tablet, and desktop.</li>
-        <li><strong>Touch Context Drawer:</strong> Slide-up diagnostic drawer for evidence & causes on smaller viewports.</li>
-        <li><strong>Bespoke Brand Theme:</strong> Signature Forest Green (<code>#145C38</code>) with Mint (<code>#ECF6E8</code>) dark-mode accents.</li>
+        <li><strong>Design Token System:</strong> Clean light-mode UI (<code>cluezy-ui.css</code>) with self-hosted Inter font, Lucide icons, WCAG AA contrast, and responsive <code>100dvh</code> mobile layouts.</li>
+        <li><strong>Groq Multi-Model Fallback:</strong> Automatic in-flight failover across <code>openai/gpt-oss-120b</code> → <code>openai/gpt-oss-20b</code> → <code>qwen/qwen3.8-27b</code> on HTTP 429 rate limits.</li>
+        <li><strong>Honest Context Panel:</strong> Hidden until real evidence or ranked causes exist, with live percentage bars.</li>
       </ul>
     </td>
   </tr>
@@ -92,25 +110,25 @@ CLUEZY's architecture guarantees that AI reasoning is constrained by determinist
 ```
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │                           CLUEZY PRESENTATION LAYER                             │
-│       Desktop / Tablet / Mobile Web  •  Tailwind CSS  •  Vanilla ES6+           │
+│  Web UI (cluezy-ui.css) • Floating Voice PiP • Share Screenshot • Live Assist   │
 └────────────────────────────────────────┬────────────────────────────────────────┘
-                                         │ JSON over HTTPS (Async Client)
+                                         │ JSON / Image Bytes over HTTPS (+ Live WS)
                                          ▼
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │                        FASTAPI HIGH-CONCURRENCY BACKEND                         │
 │  ┌──────────────────────┐  ┌──────────────────────┐  ┌──────────────────────┐   │
-│  │ Dual Auth & Security │  │ Investigation Flow   │  │  Session Rate Limiter│   │
-│  │ (ES256 JWKS + Ephem) │  │ Lifecycle Manager    │  │  (200k daily tokens) │   │
+│  │ Dual Auth & Security │  │ Investigation & Live │  │  Session Rate Limiter│   │
+│  │ (ES256 JWKS + Ephem) │  │ Vision / Token API   │  │  (200k daily tokens) │   │
 │  └──────────┬───────────┘  └──────────┬───────────┘  └──────────┬───────────┘   │
 └─────────────┼─────────────────────────┼─────────────────────────┼───────────────┘
               │                         │                         │
               ▼                         ▼                         ▼
 ┌───────────────────────────┐ ┌───────────────────────────┐ ┌────────────────────┐
-│   DETERMINISTIC ENGINE    │ │   NEURO-REASONING (AI)    │ │ PERSISTENCE LAYER  │
-│  • Diagnostic Rules       │ │  • Groq API Acceleration  │ │ • Supabase Postgres│
-│  • Evidence Extraction    │ │  • openai/gpt-oss-120b    │ │ • 12 Relational    │
-│  • Cause Probability Math │ │  • Log & Error Parser     │ │   ORM Models       │
-│  • Step Runbook Generator │ │  • Adaptive Questioner    │ │ • SQLite Fallback  │
+│   DETERMINISTIC ENGINE    │ │ MULTIMODAL AI & LIVE      │ │ PERSISTENCE LAYER  │
+│  • Diagnostic Rules       │ │ • Groq Primary (120B/20B) │ │ • Supabase Postgres│
+│  • Evidence Extraction    │ │ • Groq Vision (qwen3.8)   │ │ • 12 Relational    │
+│  • Weighted Cause Scoring │ │ • Gemini Vision & Live    │ │   ORM Models       │
+│  • Step Runbook Generator │ │   Ephemeral Token Fallback│ │ • SQLite Fallback  │
 └───────────────────────────┘ └───────────────────────────┘ └────────────────────┘
 ```
 
@@ -143,34 +161,41 @@ graph TD
 
 ```text
 CLUEZY/
-├── frontend/               # Ultra-lightweight pre-rendered client
-│   ├── assets/             # Brand logos, icons, and styling stylesheets
-│   │   ├── js/
-│   │   │   ├── cluezy-api.js   # Unified API client & Dual Auth token manager
-│   │   │   ├── cluezy-app.js   # Mobile responsive DOM controller & lifecycle
-│   │   │   └── supabase.js     # Bundled Supabase client
-│   ├── investigation/      # Real-time troubleshooting terminal UI
+├── frontend/               # Zero-dependency pre-rendered client
+│   ├── assets/             # Design tokens, vendor fonts/icons, and JS controllers
+│   │   ├── css/
+│   │   │   └── cluezy-ui.css   # Unified light-theme tokens, floating PiP & voice UI styles
+│   │   ├── vendor/             # Self-hosted Inter font & Lucide SVG icons
+│   │   └── js/
+│   │       ├── cluezy-api.js   # Unified API client, Dual Auth, screenshot & live APIs
+│   │       ├── cluezy-app.js   # Voice Mode, Floating PiP, Share Screenshot & Live Assist
+│   │       └── supabase.js     # Bundled Supabase client
+│   ├── investigation/      # Real-time troubleshooting & Voice Mode workspace
 │   ├── investigations/     # Past incidents & diagnostic history logs
 │   ├── solution/           # Interactive remediation execution & checklist
 │   ├── resolved/           # Incident post-mortem summary & export
 │   ├── serve.js            # Zero-dependency local Node.js development server
-│   └── vercel.json         # Vercel Edge CDN configuration
+│   ├── test-frontend.js    # Automated frontend unit & integration test suite (16 tests)
+│   ├── verify-build.js     # Asset integrity, JS syntax & secret scanner
+│   └── vercel.json         # Vercel CDN config, CSP & Permissions-Policy
 ├── backend/                # Production FastAPI application
 │   ├── app/
-│   │   ├── api/            # REST API endpoints (v1 routes)
-│   │   ├── core/           # Security, async database engine, config
-│   │   ├── models/         # 12 SQLAlchemy 2.0 ORM database models
-│   │   ├── schemas/        # Strict Pydantic v2 validation contracts
-│   │   ├── services/       # Rule evaluator & diagnostic orchestrator
-│   │   ├── ai/             # Groq SDK Async client (openai/gpt-oss-120b)
-│   │   └── main.py         # App factory, CORS, and Lifespan handlers
+│   │   ├── api/v1/endpoints/   # REST routes (health, sessions, investigations, live)
+│   │   ├── core/               # Security, payload caps, async DB engine, config
+│   │   ├── diagnostic/         # Deterministic scenario registry, rules, scorer, planner
+│   │   ├── models/             # 12 SQLAlchemy 2.0 ORM database models
+│   │   ├── schemas/            # Pydantic v2 contracts (incl. TurnPresentation & Vision)
+│   │   ├── services/           # Diagnostic orchestrator & screenshot analysis pipeline
+│   │   ├── ai/                 # Groq multi-model client, vision.py, gemini_live.py
+│   │   └── main.py             # App factory, CORS, rate limiting & Lifespan handlers
 │   ├── alembic/            # Database versioning & schema migrations
-│   ├── tests/              # End-to-end Pytest test suite
+│   ├── tests/              # End-to-end Pytest test suite (61 tests)
 │   ├── requirements.txt    # Production dependencies
 │   └── .env.example        # Environment variable specification
 ├── docs/                   # Architectural blueprints & specifications
 │   ├── API_CONTRACTS.md    # Request / Response schemas & endpoints
-│   └── ARCHITECTURE.md     # Deep dive into engine design & ER schema
+│   ├── ARCHITECTURE.md     # Deep dive into engine design & ER schema
+│   └── UI_CONTRACT.md      # Preserved frontend DOM selector inventory
 └── README.md
 ```
 
@@ -240,8 +265,12 @@ DATABASE_URL=postgresql+asyncpg://postgres:[PASSWORD]@db.[REF].supabase.co:5432/
 DATABASE_URL_SYNC=postgresql://postgres:[PASSWORD]@db.[REF].supabase.co:5432/postgres
 GROQ_API_KEY=gsk_your_groq_api_key
 GROQ_MODEL=openai/gpt-oss-120b
+GROQ_VISION_MODEL=qwen/qwen3.8-27b
+
+# Optional server-side fallback for Gemini Vision & Gemini Live WebSocket sessions
+GEMINI_API_KEY=your_optional_gemini_api_key
 ```
-*(Leave empty to automatically fall back to local `cluezy.db` SQLite).*
+*(Leave `DATABASE_URL` empty to automatically fall back to local `cluezy.db` SQLite. `GEMINI_API_KEY` is optional — Share Screenshot and Live Screen Assist use Groq `qwen/qwen3.8-27b` as primary.)*
 
 ```bash
 # Run schema migrations
@@ -267,8 +296,14 @@ Open **[http://localhost:5173](http://localhost:5173)** in your browser or mobil
 ### 3. Running Automated Tests
 
 ```bash
+# Backend suite (61 unit, integration, vision & live token tests)
 cd CLUEZY/backend
 pytest -v --disable-warnings
+
+# Frontend build verification & integration suite (16 tests)
+cd ../frontend
+node verify-build.js
+node test-frontend.js
 ```
 
 ---
@@ -277,13 +312,15 @@ pytest -v --disable-warnings
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/health` | System health check and database connectivity |
-| `POST`| `/api/v1/sessions/anonymous` | Initialize guest session (generates `clz_...` token) |
-| `POST`| `/api/v1/investigations/` | Start a new diagnostic investigation |
-| `GET` | `/api/v1/investigations/{id}` | Retrieve investigation state, evidence, and ranked causes |
-| `POST`| `/api/v1/investigations/{id}/messages` | Post message, trigger rule engine & Groq AI response |
-| `POST`| `/api/v1/investigations/{id}/actions/{action_id}/outcome` | Log remediation check outcome |
-| `GET` | `/api/v1/investigations/{id}/report` | Generate comprehensive RCA incident report |
+| `GET` | `/api/v1/health` | System health check and database connectivity |
+| `POST`| `/api/v1/sessions` | Initialize guest session (generates `clz_...` token) |
+| `POST`| `/api/v1/investigations` | Start a new diagnostic investigation |
+| `GET` | `/api/v1/investigations/{id}` | Retrieve investigation state, messages, evidence, and ranked causes |
+| `POST`| `/api/v1/investigations/{id}/progress` | Submit diagnostic answer, text message, or fix outcome |
+| `POST`| `/api/v1/investigations/{id}/screenshot` | Analyze approved screenshot bytes with vision model & update investigation |
+| `POST`| `/api/v1/investigations/{id}/resolve` | Confirm explicit resolution and generate RCA post-mortem report |
+| `POST`| `/api/v1/live/groq-turn` | Primary Groq Vision Live Screen Assist turn (diffs earlier + current live frame) |
+| `POST`| `/api/v1/live/token` | Issue short-lived Gemini Live ephemeral token (automatic fallback) |
 
 For complete schemas and payload examples, refer to [docs/API_CONTRACTS.md](docs/API_CONTRACTS.md).
 
