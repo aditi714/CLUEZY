@@ -34,7 +34,7 @@
         },
         {
           "key": "Permissions-Policy",
-          "value": "microphone=(self)"
+          "value": "microphone=(self), display-capture=(self)"
         }
       ]
     }

@@ -1,7 +1,7 @@
 """Investigation API endpoints with dual authenticated user and anonymous session support."""
 
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -23,6 +23,8 @@ from app.schemas.investigation import (
     InvestigationListItem,
     InvestigationProgressRequest,
     InvestigationResolveRequest,
+    ScreenshotAnalyzeRequest,
+    ScreenshotAnalyzeResponse,
 )
 from app.schemas.message import MessageResponse
 from app.schemas.report import ReportResponse
@@ -147,6 +149,50 @@ async def claim_anonymous_investigations(
     )
 
 
+@router.post(
+    "/screenshot",
+    response_model=APIResponse[ScreenshotAnalyzeResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Analyze Approved Screenshot (New Investigation)",
+    description="Create a new troubleshooting investigation from an approved screenshot using a server-side vision model.",
+)
+async def analyze_screenshot_new_investigation(
+    payload: ScreenshotAnalyzeRequest,
+    identity: TroubleshooterIdentity = Depends(require_troubleshooter_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        investigation, analysis = await investigation_service.analyze_investigation_screenshot(
+            db=db,
+            session_id=identity.session_id,
+            user_id=identity.user_id,
+            identifier=None,
+            request=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    return APIResponse(
+        success=True,
+        data=ScreenshotAnalyzeResponse(
+            investigation=_to_detail_response(investigation),
+            analysis_summary=analysis.observed_summary,
+            provider=analysis.provider,
+            model_used=analysis.model_used,
+            image_bytes_received=analysis.image_bytes_received,
+        ),
+        message="Screenshot analyzed and investigation created.",
+    )
+
+
 @router.get(
     "/{identifier}",
     response_model=APIResponse[InvestigationDetailResponse],
@@ -195,6 +241,50 @@ async def progress_investigation(
         success=True,
         data=_to_detail_response(investigation),
         message="Investigation progressed successfully.",
+    )
+
+
+@router.post(
+    "/{identifier}/screenshot",
+    response_model=APIResponse[ScreenshotAnalyzeResponse],
+    summary="Analyze Approved Screenshot in Active Investigation",
+    description="Send user-approved screenshot image bytes alongside the current troubleshooting question and investigation context to a vision-capable model.",
+)
+async def analyze_investigation_screenshot(
+    identifier: str,
+    payload: ScreenshotAnalyzeRequest,
+    identity: TroubleshooterIdentity = Depends(require_troubleshooter_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        investigation, analysis = await investigation_service.analyze_investigation_screenshot(
+            db=db,
+            session_id=identity.session_id,
+            user_id=identity.user_id,
+            identifier=identifier,
+            request=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    return APIResponse(
+        success=True,
+        data=ScreenshotAnalyzeResponse(
+            investigation=_to_detail_response(investigation),
+            analysis_summary=analysis.observed_summary,
+            provider=analysis.provider,
+            model_used=analysis.model_used,
+            image_bytes_received=analysis.image_bytes_received,
+        ),
+        message="Screenshot analyzed and added to investigation.",
     )
 
 

@@ -490,6 +490,143 @@ async function runTests() {
     passed++;
   }
 
+  // Test 14: On-demand screenshot analysis sends actual base64 image bytes and updates investigation
+  {
+    CluezyAPI.setSupabaseClient(null);
+    storageMap.clear();
+    localStorage.setItem("cluezy_session_token", "clz_shot_session_999");
+    CluezyAPI.setCurrentInvestigationId("INV-7070");
+    recordedCalls.length = 0;
+
+    const fakeDataUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgK";
+    fetchResponder = async (url, opts) => {
+      assert.strictEqual(url, "http://localhost:8000/api/v1/investigations/INV-7070/screenshot");
+      assert.strictEqual(opts.method, "POST");
+      assert.strictEqual(opts.headers["X-Session-Token"], "clz_shot_session_999");
+      const body = JSON.parse(opts.body);
+      assert.strictEqual(body.image_base64, fakeDataUrl);
+      assert.strictEqual(body.mime_type, "image/jpeg");
+      assert.strictEqual(body.current_question, "Does 1.1.1.1 reply?");
+      return makeJsonResponse(200, {
+        success: true,
+        data: {
+          investigation: {
+            reference_id: "INV-7070",
+            title: "Wi-Fi DNS Issue",
+            status: "active",
+            messages: [
+              {
+                sender: "assistant",
+                content: "I see DNS_PROBE_FINISHED_NXDOMAIN on screen.",
+                presentation: {
+                  spoken: "I see a DNS error on screen. Let's flush DNS.",
+                  summary: "DNS error observed in screenshot.",
+                  checks: [],
+                  question: { text: "Ready to run ipconfig /flushdns?", options: ["Yes", "No"] },
+                },
+              },
+            ],
+          },
+          analysis_summary: "DNS error observed in screenshot.",
+          provider: "groq",
+          model_used: "qwen/qwen3.8-27b",
+          image_bytes_received: 24500,
+        },
+      });
+    };
+
+    const res = await CluezyAPI.analyzeScreenshot("INV-7070", {
+      image_base64: fakeDataUrl,
+      mime_type: "image/jpeg",
+      current_question: "Does 1.1.1.1 reply?",
+      filename: "screen.jpg",
+    });
+    assert.strictEqual(res.provider, "groq");
+    assert.strictEqual(res.image_bytes_received, 24500);
+    assert.strictEqual(res.investigation.reference_id, "INV-7070");
+    console.log("  [PASS] 14. On-demand screenshot analysis sends real image bytes and updates investigation");
+    passed++;
+  }
+
+  // Test 15: Live Screen Assist requests backend-issued short-lived ephemeral token with session checks
+  {
+    storageMap.clear();
+    localStorage.setItem("cluezy_session_token", "clz_live_session_888");
+    CluezyAPI.setCurrentInvestigationId("INV-7070");
+    recordedCalls.length = 0;
+
+    fetchResponder = async (url, opts) => {
+      assert.strictEqual(url, "http://localhost:8000/api/v1/live/token");
+      assert.strictEqual(opts.method, "POST");
+      assert.strictEqual(opts.headers["X-Session-Token"], "clz_live_session_888");
+      const body = JSON.parse(opts.body);
+      assert.strictEqual(body.investigation_id, "INV-7070");
+      assert.strictEqual(body.current_question, "Does 1.1.1.1 reply?");
+      return makeJsonResponse(200, {
+        success: true,
+        data: {
+          token: "auth_tokens/ephemeral_abc",
+          ws_url: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained",
+          model: "models/gemini-2.5-flash-native-audio-preview-12-2025",
+          expires_at: "2026-12-11T19:00:00Z",
+          frame_rate_hz: 1.0,
+        },
+      });
+    };
+
+    const liveTok = await CluezyAPI.requestLiveToken({
+      investigation_id: "INV-7070",
+      current_question: "Does 1.1.1.1 reply?",
+      voice_lang: "en-IN",
+    });
+    assert.strictEqual(liveTok.token, "auth_tokens/ephemeral_abc");
+    assert.strictEqual(liveTok.frame_rate_hz, 1.0);
+    console.log("  [PASS] 15. Live Screen Assist ephemeral token issuance reuses session auth");
+    passed++;
+  }
+
+  // Test 16: Free Groq Vision Live Screen Assist fallback submits latest + previous frame
+  {
+    storageMap.clear();
+    localStorage.setItem("cluezy_session_token", "clz_groq_live_555");
+    CluezyAPI.setCurrentInvestigationId("INV-7070");
+    recordedCalls.length = 0;
+
+    const frameA = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/frameA";
+    const frameB = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/frameB";
+    fetchResponder = async (url, opts) => {
+      assert.strictEqual(url, "http://localhost:8000/api/v1/live/groq-turn");
+      assert.strictEqual(opts.method, "POST");
+      assert.strictEqual(opts.headers["X-Session-Token"], "clz_groq_live_555");
+      const body = JSON.parse(opts.body);
+      assert.strictEqual(body.spoken_text, "What changed?");
+      assert.strictEqual(body.current_frame_base64, frameB);
+      assert.strictEqual(body.previous_frame_base64, frameA);
+      return makeJsonResponse(200, {
+        success: true,
+        data: {
+          spoken_reply: "Your DNS changed to 8.8.8.8 and Wi-Fi now shows Connected.",
+          provider: "groq",
+          model_used: "qwen/qwen3.8-27b",
+          frames_analyzed: 2,
+          image_bytes_received: 18200,
+        },
+      });
+    };
+
+    const groqRes = await CluezyAPI.submitGroqLiveScreenTurn({
+      spoken_text: "What changed?",
+      current_frame_base64: frameB,
+      previous_frame_base64: frameA,
+      investigation_id: "INV-7070",
+      voice_lang: "en-IN",
+    });
+    assert.strictEqual(groqRes.provider, "groq");
+    assert.strictEqual(groqRes.frames_analyzed, 2);
+    console.log("  [PASS] 16. Free Groq Vision Live Screen Assist fallback sends current + previous frames");
+    passed++;
+  }
+
   console.log(`\nAll ${passed} frontend tests PASSED!`);
 }
 

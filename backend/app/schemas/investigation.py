@@ -153,3 +153,46 @@ class InvestigationResolveRequest(BaseModel):
         description="Optional final confirmation notes from the user",
     )
 
+
+class ScreenshotAnalyzeRequest(BaseModel):
+    """Payload to analyze an approved screenshot in the context of an investigation."""
+    image_base64: str = Field(
+        ...,
+        min_length=32,
+        description="Base64-encoded PNG, JPEG, or WebP screenshot (raw or data URL).",
+    )
+    mime_type: Optional[str] = Field(
+        default="image/jpeg",
+        max_length=50,
+        description="MIME type of the screenshot (image/jpeg, image/png, image/webp).",
+    )
+    user_prompt: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+        description="Optional user note or spoken question accompanying the screenshot.",
+    )
+    current_question: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Current troubleshooting step or question displayed to the user.",
+    )
+    question_id: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="Optional ID of the active diagnostic question.",
+    )
+    filename: Optional[str] = Field(
+        default=None,
+        max_length=255,
+        description="Optional client filename label for display.",
+    )
+
+
+class ScreenshotAnalyzeResponse(BaseModel):
+    """Response after vision model analyzes screenshot bytes and updates the investigation."""
+    investigation: InvestigationDetailResponse
+    analysis_summary: str
+    provider: str
+    model_used: str
+    image_bytes_received: int
+

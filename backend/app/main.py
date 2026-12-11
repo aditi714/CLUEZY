@@ -12,6 +12,7 @@ from app.core.database import check_db_connectivity, engine, init_db
 from app.core.errors import register_exception_handlers
 from app.core.security import (
     MAX_REQUEST_BODY_BYTES,
+    MAX_SCREENSHOT_BODY_BYTES,
     SESSION_HEADER_NAME,
     hash_ip,
     rate_limiter,
@@ -59,14 +60,20 @@ def create_application() -> FastAPI:
         content_length = request.headers.get("content-length")
         if content_length:
             try:
-                if int(content_length) > MAX_REQUEST_BODY_BYTES:
+                clean_path = request.url.path.rstrip("/")
+                max_bytes = (
+                    MAX_SCREENSHOT_BODY_BYTES
+                    if (clean_path.endswith("/screenshot") or clean_path.endswith("/live/groq-turn"))
+                    else MAX_REQUEST_BODY_BYTES
+                )
+                if int(content_length) > max_bytes:
                     return JSONResponse(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                         content={
                             "success": False,
                             "error": {
                                 "code": "PAYLOAD_TOO_LARGE",
-                                "message": f"Request payload exceeds maximum limit of {MAX_REQUEST_BODY_BYTES} bytes.",
+                                "message": f"Request payload exceeds maximum limit of {max_bytes} bytes.",
                                 "details": None,
                             },
                         },

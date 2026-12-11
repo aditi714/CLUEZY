@@ -704,18 +704,23 @@
         }
 
         if (!response.ok || (payload && payload.success === false)) {
+          var detailObj = payload && payload.detail && typeof payload.detail === "object" ? payload.detail : null;
           var errMsg =
             (payload && payload.error && payload.error.message) ||
-            (payload && payload.detail) ||
+            (detailObj && detailObj.message) ||
+            (payload && typeof payload.detail === "string" ? payload.detail : null) ||
             (response.status === 503
-              ? "Backend service is currently initializing or restarting on Hugging Face. Please retry in a few moments."
+              ? "Backend service is currently unavailable or restarting. Please retry in a few moments."
               : response.status === 502 || response.status === 504
               ? "Gateway timeout contacting backend server. Please retry."
               : "Request failed with status " + response.status);
           var apiErr = new Error(errMsg);
           apiErr.status = response.status;
-          apiErr.code = (payload && payload.error && payload.error.code) || "API_ERROR";
-          apiErr.details = payload && payload.error ? payload.error.details : null;
+          apiErr.code =
+            (payload && payload.error && payload.error.code) ||
+            (detailObj && detailObj.code) ||
+            "API_ERROR";
+          apiErr.details = payload && payload.error ? payload.error.details : detailObj;
           throw apiErr;
         }
 
@@ -1026,6 +1031,94 @@
     getReport: async function (identifier) {
       var inv = await this.getInvestigation(identifier);
       return inv ? inv.report : null;
+    },
+
+    /**
+     * Send a user-approved screenshot (actual image bytes as base64 / data URL) to the vision backend.
+     * Works for an active investigation or starts a new one if no investigation identifier is set.
+     */
+    analyzeScreenshot: async function (identifier, options) {
+      options = options || {};
+      var id = (identifier || this.getCurrentInvestigationId() || "").trim().replace(/^#/, "");
+      if (!options.image_base64) {
+        var valErr = new Error("Screenshot image data is required.");
+        valErr.code = "VALIDATION_ERROR";
+        throw valErr;
+      }
+      var useExisting = Boolean(id && id.indexOf("OFFLINE-") !== 0);
+      var path = useExisting
+        ? "/investigations/" + encodeURIComponent(id) + "/screenshot"
+        : "/investigations/screenshot";
+
+      var body = {
+        image_base64: options.image_base64,
+        mime_type: options.mime_type || "image/jpeg",
+        user_prompt: options.user_prompt || undefined,
+        current_question: options.current_question || undefined,
+        question_id: options.question_id || undefined,
+        filename: options.filename || "screenshot.jpg",
+      };
+
+      var result = await this.request(path, {
+        method: "POST",
+        body: body,
+        timeoutMs: 45000,
+      });
+
+      if (result && result.investigation) {
+        if (result.investigation.reference_id) {
+          this.setCurrentInvestigationId(result.investigation.reference_id);
+        } else if (result.investigation.id) {
+          this.setCurrentInvestigationId(result.investigation.id);
+        }
+      }
+      this._recordLocalTokenUsage(600);
+      return result;
+    },
+
+    /**
+     * Request a backend-issued short-lived Gemini Live ephemeral token for Live Screen Assist.
+     * Reuses Cluezy's existing session/auth headers; keeps long-lived Gemini credentials on the server.
+     */
+    requestLiveToken: async function (options) {
+      options = options || {};
+      var id = (options.investigation_id || this.getCurrentInvestigationId() || "").trim().replace(/^#/, "");
+      var body = {
+        investigation_id: id && id.indexOf("OFFLINE-") !== 0 ? id : undefined,
+        current_question: options.current_question || undefined,
+        voice_lang: options.voice_lang || "en-IN",
+      };
+      return await this.request("/live/token", {
+        method: "POST",
+        body: body,
+        timeoutMs: 25000,
+      });
+    },
+
+    /**
+     * Free Groq Vision fallback turn for Live Screen Assist when Gemini Live is unconfigured/unavailable.
+     * Sends the latest live screen frame (plus optional earlier frame for change detection) and spoken question.
+     */
+    submitGroqLiveScreenTurn: async function (options) {
+      options = options || {};
+      var id = (options.investigation_id || this.getCurrentInvestigationId() || "").trim().replace(/^#/, "");
+      var body = {
+        spoken_text: options.spoken_text,
+        current_frame_base64: options.current_frame_base64,
+        previous_frame_base64: options.previous_frame_base64 || undefined,
+        mime_type: options.mime_type || "image/jpeg",
+        investigation_id: id && id.indexOf("OFFLINE-") !== 0 ? id : undefined,
+        current_question: options.current_question || undefined,
+        voice_lang: options.voice_lang || "en-IN",
+        history: Array.isArray(options.history) ? options.history : [],
+      };
+      var res = await this.request("/live/groq-turn", {
+        method: "POST",
+        body: body,
+        timeoutMs: 40000,
+      });
+      this._recordLocalTokenUsage(400);
+      return res;
     },
 
     /**

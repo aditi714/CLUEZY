@@ -7,7 +7,8 @@ from collections import defaultdict, deque
 from typing import Deque, Dict, Optional
 
 SESSION_HEADER_NAME = "X-Session-Token"
-MAX_REQUEST_BODY_BYTES = 65536  # 64 KB maximum payload size
+MAX_REQUEST_BODY_BYTES = 65536  # 64 KB maximum payload size for standard JSON endpoints
+MAX_SCREENSHOT_BODY_BYTES = 6 * 1024 * 1024  # 6 MB maximum payload size for approved screenshot analysis
 
 
 def generate_session_token() -> str:

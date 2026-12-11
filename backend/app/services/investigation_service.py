@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.ai.classifier import problem_classifier
 from app.ai.conversational import conversational_troubleshooter
 from app.ai.extractor import evidence_extractor
+from app.ai.vision import ScreenshotAnalysisResult, vision_analyzer
 from app.core.errors import ResourceNotFoundException
 from app.diagnostic.engine import diagnostic_engine
 from app.diagnostic.registry import TriageDisposition, scenario_registry
@@ -24,6 +25,7 @@ from app.models.session import AnonymousSession
 from app.schemas.investigation import (
     InvestigationCreateRequest,
     InvestigationProgressRequest,
+    ScreenshotAnalyzeRequest,
 )
 from app.schemas.message import build_fallback_turn_presentation
 from app.services.session_service import session_service
@@ -1126,6 +1128,224 @@ class InvestigationService:
             await db.commit()
 
         return len(claimed_refs), claimed_refs
+
+    async def analyze_investigation_screenshot(
+        self,
+        db: AsyncSession,
+        session_id: Optional[uuid.UUID],
+        request: ScreenshotAnalyzeRequest,
+        identifier: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Tuple[Investigation, ScreenshotAnalysisResult]:
+        """Analyze an approved screenshot using a vision model and update the active investigation."""
+        if session_id:
+            await self._charge_session_tokens(db, session_id, 600)
+
+        investigation: Optional[Investigation] = None
+        if identifier:
+            investigation = await self.get_investigation(
+                db=db,
+                session_id=session_id,
+                identifier=identifier,
+                user_id=user_id,
+            )
+
+        # Build rich investigation context for the vision model
+        current_question = request.current_question
+        inv_context: Dict[str, Any] = {}
+        active_scenario_id = "conversational"
+
+        if investigation:
+            for e in investigation.evidence or []:
+                if e.key.lower() == "active_scenario_id":
+                    active_scenario_id = str(e.value)
+                    break
+
+            if not current_question:
+                for m in reversed(investigation.messages or []):
+                    if m.sender == "assistant":
+                        pres = (m.extra_data or {}).get("presentation") if isinstance(m.extra_data, dict) else None
+                        if isinstance(pres, dict) and isinstance(pres.get("question"), dict) and pres["question"].get("text"):
+                            current_question = pres["question"]["text"]
+                        else:
+                            current_question = (m.content or "").strip()
+                        break
+
+            inv_context = {
+                "title": investigation.title,
+                "problem_description": investigation.problem_description,
+                "category": investigation.category,
+                "evidence_summary": [
+                    f"{e.key}: {e.value}"
+                    for e in (investigation.evidence or [])
+                    if e.key.lower() != "active_scenario_id" and e.value not in ("None", "unknown")
+                ][:8],
+                "causes_summary": [
+                    f"{c.title} ({c.likelihood}, {int(round((c.confidence_score or 0) * 100))}%)"
+                    for c in (investigation.candidate_causes or [])
+                ][:4],
+            }
+        else:
+            inv_context = {
+                "title": "Screenshot Diagnostic Investigation",
+                "problem_description": request.user_prompt or "User shared a screenshot for troubleshooting.",
+                "category": "General",
+                "evidence_summary": [],
+                "causes_summary": [],
+            }
+
+        # Call server-side vision model with actual image bytes
+        analysis = await vision_analyzer.analyze_screenshot(
+            image_base64=request.image_base64,
+            mime_type=request.mime_type,
+            investigation_context=inv_context,
+            current_question=current_question,
+            user_prompt=request.user_prompt,
+        )
+
+        # If no active investigation yet, create one grounded in the screenshot findings
+        if not investigation:
+            ref_id = await self._generate_reference_id(db)
+            title_src = analysis.presentation.summary or analysis.observed_summary
+            title_val = title_src[:120].strip() or "Screenshot Troubleshooting"
+            investigation = Investigation(
+                reference_id=ref_id,
+                session_id=session_id,
+                user_id=user_id,
+                title=title_val,
+                problem_description=request.user_prompt or analysis.observed_summary,
+                status="active",
+                category="Software",
+            )
+            db.add(investigation)
+            await db.flush()
+            db.add(
+                Evidence(
+                    investigation_id=investigation.id,
+                    category="system",
+                    key="active_scenario_id",
+                    value="conversational",
+                    confidence=1.0,
+                    source="system_triage",
+                )
+            )
+
+        if investigation.status == "resolved":
+            investigation.status = "active"
+            investigation.resolved_at = None
+
+        turn_ts = datetime.now(timezone.utc)
+        assistant_ts = turn_ts + timedelta(milliseconds=60)
+        size_kb = max(1, round(analysis.image_bytes_received / 1024))
+        fname_label = request.filename or "captured-screen.jpg"
+        user_msg_content = f"[Shared screenshot: {fname_label} ({size_kb} KB)]"
+        if request.user_prompt and request.user_prompt.strip():
+            user_msg_content += f"\n{request.user_prompt.strip()}"
+
+        db.add(
+            Message(
+                investigation_id=investigation.id,
+                sender="user",
+                content=user_msg_content,
+                suggested_responses=[],
+                extra_data={
+                    "has_screenshot": True,
+                    "image_bytes": analysis.image_bytes_received,
+                    "filename": fname_label,
+                    "question_id": request.question_id,
+                },
+                created_at=turn_ts,
+            )
+        )
+
+        # Persist visually extracted evidence items
+        existing_ev_by_key: Dict[str, Evidence] = {
+            e.key.lower(): e for e in (investigation.evidence or [])
+        }
+        for ev_item in analysis.extracted_evidence:
+            k_low = ev_item.key.lower()
+            if k_low in existing_ev_by_key:
+                existing_ev_by_key[k_low].value = ev_item.value
+                existing_ev_by_key[k_low].source = "screenshot_vision"
+            else:
+                new_ev = Evidence(
+                    investigation_id=investigation.id,
+                    category=ev_item.category or "visual",
+                    key=ev_item.key,
+                    value=ev_item.value,
+                    confidence=ev_item.confidence,
+                    source="screenshot_vision",
+                )
+                db.add(new_ev)
+                existing_ev_by_key[k_low] = new_ev
+
+        # If Wi-Fi scenario is active and screenshot unambiguously verified a diagnostic fact, update cause scores
+        if active_scenario_id == "wifi_no_internet" and analysis.wifi_evidence_hints:
+            for hint_key, hint_val in analysis.wifi_evidence_hints.items():
+                k_low = hint_key.lower()
+                if k_low in existing_ev_by_key:
+                    existing_ev_by_key[k_low].value = str(hint_val)
+                    existing_ev_by_key[k_low].source = "screenshot_vision"
+                else:
+                    new_ev = Evidence(
+                        investigation_id=investigation.id,
+                        category="diagnostic_check",
+                        key=hint_key,
+                        value=str(hint_val),
+                        confidence=0.95,
+                        source="screenshot_vision",
+                    )
+                    db.add(new_ev)
+                    existing_ev_by_key[k_low] = new_ev
+
+            await db.flush()
+            emap = self._build_evidence_map(list(existing_ev_by_key.values()))
+            answered_qids: Set[str] = {
+                m.extra_data["question_id"]
+                for m in (investigation.messages or [])
+                if isinstance(m.extra_data, dict) and m.extra_data.get("question_id")
+            }
+            scored_causes, _planned = diagnostic_engine.evaluate_and_progress(
+                evidence_map=emap,
+                answered_question_ids=answered_qids,
+            )
+            existing_causes_map = {c.title.lower(): c for c in (investigation.candidate_causes or [])}
+            for sc in scored_causes:
+                matched_c = existing_causes_map.get(sc.title.lower())
+                if matched_c:
+                    matched_c.likelihood = sc.likelihood
+                    matched_c.confidence_score = sc.score
+                    matched_c.status = sc.status
+                    if sc.reasons:
+                        matched_c.notes = "\n".join(sc.reasons)
+
+        # Record assistant response with structured TurnPresentation so Voice Mode can read it aloud
+        db.add(
+            Message(
+                investigation_id=investigation.id,
+                sender="assistant",
+                content=analysis.reply_text,
+                suggested_responses=analysis.suggested_responses,
+                extra_data={
+                    "step_type": "screenshot_analysis",
+                    "scenario_id": active_scenario_id,
+                    "vision_provider": analysis.provider,
+                    "vision_model": analysis.model_used,
+                    "image_bytes_received": analysis.image_bytes_received,
+                    "presentation": analysis.presentation.model_dump(),
+                },
+                created_at=assistant_ts,
+            )
+        )
+
+        await db.commit()
+        updated_inv = await self.get_investigation(
+            db=db,
+            session_id=session_id,
+            identifier=str(investigation.id),
+            user_id=user_id,
+        )
+        return updated_inv, analysis
 
 
 investigation_service = InvestigationService()

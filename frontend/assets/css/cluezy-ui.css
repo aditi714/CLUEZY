@@ -1347,3 +1347,103 @@ body.cluezy-no-page-scroll .cluezy-vm-hint {
   font-size: var(--clz-font-12) !important;
   color: var(--clz-text-muted) !important;
 }
+
+/* Float Button in Voice Mode Topbar */
+body.cluezy-no-page-scroll .cluezy-vm-float-btn {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  background-color: var(--clz-brand) !important;
+  border: 1px solid var(--clz-brand) !important;
+  border-radius: var(--clz-radius-8) !important;
+  color: var(--clz-on-brand) !important;
+  font-family: var(--clz-font-sans) !important;
+  font-size: var(--clz-font-14) !important;
+  font-weight: 500 !important;
+  padding: 6px 12px !important;
+  min-height: 38px !important;
+  cursor: pointer !important;
+  transition: background-color 0.15s ease !important;
+}
+
+body.cluezy-no-page-scroll .cluezy-vm-float-btn:hover {
+  background-color: var(--clz-brand-hover) !important;
+  border-color: var(--clz-brand-hover) !important;
+}
+
+/* In-Page Compact Floating Dock Fallback (when Document PiP is unavailable or blocked) */
+#cluezy-vm-floating-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: 372px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 40px);
+  z-index: 2147483000;
+  border-radius: var(--clz-radius-12, 12px);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--clz-border-strong, #cbd5e1);
+  background: var(--clz-bg, #f8faf9);
+  overflow: hidden;
+  display: none;
+  flex-direction: column;
+}
+
+#cluezy-vm-floating-dock.open {
+  display: flex;
+}
+
+/* Pending Image Attachment Chip in Chat Composer */
+.cluezy-pending-img-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin: 0 0 8px 0;
+  background: var(--clz-surface, #ffffff);
+  border: 1px solid var(--clz-border-strong, #cbd5e1);
+  border-radius: var(--clz-radius-8, 8px);
+  font-family: var(--clz-font-sans, Inter, system-ui, sans-serif);
+  font-size: 13px;
+  color: var(--clz-text-primary, #13251e);
+}
+
+.cluezy-pending-img-chip img {
+  width: 44px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--clz-border, #e2e8f0);
+}
+
+.cluezy-pending-img-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.cluezy-pending-img-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cluezy-pending-img-sub {
+  font-size: 11px;
+  color: var(--clz-text-secondary, #475569);
+}
+
+.cluezy-pending-img-remove {
+  background: transparent;
+  border: 1px solid var(--clz-border-strong, #cbd5e1);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--clz-text-secondary, #475569);
+}
+
+.cluezy-pending-img-remove:hover {
+  border-color: var(--clz-danger, #dc2626);
+  color: var(--clz-danger, #dc2626);
+}

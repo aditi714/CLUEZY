@@ -56,6 +56,7 @@
     lastSpokenMessageId: null,
     solutionActiveStepIndex: 0,
     checkedChecklistKeys: {},
+    pendingScreenshotAttachment: null,
   };
 
   // ============================================================================
@@ -646,7 +647,868 @@
   })();
 
   // ============================================================================
-  // HANDS-FREE VOICE MODE STATE MACHINE MODULE
+  // LIVE SCREEN ASSIST MODULE (Gemini Live API + Free Groq Vision Live Fallback)
+  // ============================================================================
+  var CluezyLiveAssist = (function () {
+    var status = "off"; // "off" | "connecting" | "active"
+    var providerMode = "none"; // "none" | "gemini" | "groq"
+    var screenStream = null;
+    var micStream = null;
+    var ws = null;
+    var captureVideo = null;
+    var captureCanvas = null;
+    var captureCtx = null;
+    var frameTimer = null;
+    var frameEncodeInFlight = false;
+    var micAudioCtx = null;
+    var micSourceNode = null;
+    var micProcessorNode = null;
+    var playbackAudioCtx = null;
+    var playbackCursorTime = 0;
+    var activePlaybackSources = [];
+    var isModelSpeaking = false;
+    var isThinkingTurn = false;
+    var framesSent = 0;
+    var framesSkipped = 0;
+    var lastUserTranscript = "";
+    var lastAssistantTranscript = "";
+    var lastError = null;
+    var targetFps = 1.0;
+    var MAX_WS_BUFFERED_BYTES = 262144; // 256 KB backpressure threshold -> skip stale frames
+    var onStateChangeCb = null;
+    var onSuspendOrdinaryVoiceCb = null;
+    var onResumeOrdinaryVoiceCb = null;
+    var intentionalStop = false;
+
+    // Groq Live Vision Fallback state (keeps rolling live frames + dedicated single-pipeline mic)
+    var groqRecognition = null;
+    var groqSilenceTimer = null;
+    var groqRestartTimer = null;
+    var groqAccFinal = "";
+    var groqLiveInterim = "";
+    var groqLatestFrame = null; // dataUrl string
+    var groqReferenceFrame = null; // earlier frame for "What changed?" / "Did that fix it?"
+    var groqHistory = [];
+    var activeSessionOptions = {};
+
+    function configureHooks(hooks) {
+      hooks = hooks || {};
+      onStateChangeCb = hooks.onStateChange || null;
+      onSuspendOrdinaryVoiceCb = hooks.onSuspendOrdinaryVoice || null;
+      onResumeOrdinaryVoiceCb = hooks.onResumeOrdinaryVoice || null;
+    }
+
+    function notifyState() {
+      if (typeof onStateChangeCb === "function") {
+        try {
+          onStateChangeCb(getStateSnapshot());
+        } catch (_e) {}
+      }
+    }
+
+    function getStateSnapshot() {
+      return {
+        status: status,
+        providerMode: providerMode,
+        isActive: status === "active",
+        isConnecting: status === "connecting",
+        isThinkingTurn: isThinkingTurn,
+        screenSharingActive: Boolean(screenStream && screenStream.getVideoTracks().some(function (t) { return t.readyState === "live"; })),
+        isModelSpeaking: isModelSpeaking,
+        framesSent: framesSent,
+        framesSkipped: framesSkipped,
+        targetFps: targetFps,
+        lastUserTranscript: lastUserTranscript,
+        lastAssistantTranscript: lastAssistantTranscript,
+        lastError: lastError,
+      };
+    }
+
+    function isScreenCaptureSupported(targetWin) {
+      var w = targetWin || window;
+      return Boolean(
+        (w && w.navigator && w.navigator.mediaDevices && typeof w.navigator.mediaDevices.getDisplayMedia === "function") ||
+          (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function")
+      );
+    }
+
+    function float32ToInt16PcmBase64(float32Array, inputSampleRate) {
+      var targetRate = 16000;
+      var samples;
+      if (inputSampleRate && Math.abs(inputSampleRate - targetRate) > 100) {
+        var ratio = inputSampleRate / targetRate;
+        var outLen = Math.max(1, Math.floor(float32Array.length / ratio));
+        samples = new Int16Array(outLen);
+        for (var i = 0; i < outLen; i++) {
+          var srcIdx = Math.min(float32Array.length - 1, Math.floor(i * ratio));
+          var s = Math.max(-1, Math.min(1, float32Array[srcIdx]));
+          samples[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+      } else {
+        samples = new Int16Array(float32Array.length);
+        for (var j = 0; j < float32Array.length; j++) {
+          var v = Math.max(-1, Math.min(1, float32Array[j]));
+          samples[j] = v < 0 ? v * 0x8000 : v * 0x7fff;
+        }
+      }
+      var bytes = new Uint8Array(samples.buffer);
+      var bin = "";
+      var chunkSize = 0x8000;
+      for (var k = 0; k < bytes.length; k += chunkSize) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(k, k + chunkSize));
+      }
+      return btoa(bin);
+    }
+
+    function interruptPlayback() {
+      activePlaybackSources.forEach(function (src) {
+        try {
+          src.stop();
+        } catch (_e) {}
+      });
+      activePlaybackSources = [];
+      if (playbackAudioCtx) {
+        playbackCursorTime = playbackAudioCtx.currentTime;
+      }
+      if (providerMode === "groq") {
+        CluezyVoice.stopSpeaking();
+        isModelSpeaking = false;
+        if (status === "active" && !isThinkingTurn) {
+          startGroqLiveListening();
+        }
+      } else {
+        isModelSpeaking = false;
+      }
+      notifyState();
+    }
+
+    function grabCurrentVideoFrameDataUrl() {
+      if (!captureVideo || captureVideo.readyState < 2 || !captureVideo.videoWidth) return null;
+      var maxDim = 960;
+      var vw = captureVideo.videoWidth;
+      var vh = captureVideo.videoHeight;
+      var scale = Math.min(1, maxDim / Math.max(vw, vh));
+      var cw = Math.max(64, Math.round(vw * scale));
+      var ch = Math.max(64, Math.round(vh * scale));
+      if (!captureCanvas) {
+        captureCanvas = document.createElement("canvas");
+        captureCtx = captureCanvas.getContext("2d");
+      }
+      if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
+        captureCanvas.width = cw;
+        captureCanvas.height = ch;
+      }
+      captureCtx.drawImage(captureVideo, 0, 0, cw, ch);
+      return captureCanvas.toDataURL("image/jpeg", 0.74);
+    }
+
+    function stopGroqRecognition() {
+      if (groqSilenceTimer) {
+        clearTimeout(groqSilenceTimer);
+        groqSilenceTimer = null;
+      }
+      if (groqRestartTimer) {
+        clearTimeout(groqRestartTimer);
+        groqRestartTimer = null;
+      }
+      if (groqRecognition) {
+        try {
+          groqRecognition.onend = null;
+          groqRecognition.onerror = null;
+          groqRecognition.onresult = null;
+          groqRecognition.stop();
+        } catch (_e) {}
+        groqRecognition = null;
+      }
+    }
+
+    function startGroqLocalFrameSampler() {
+      if (frameTimer) {
+        clearInterval(frameTimer);
+        frameTimer = null;
+      }
+      targetFps = 1.0;
+
+      function sampleLocal() {
+        if (status !== "active" || providerMode !== "groq") return;
+        if (frameEncodeInFlight) {
+          framesSkipped++;
+          notifyState();
+          return;
+        }
+        frameEncodeInFlight = true;
+        try {
+          var dataUrl = grabCurrentVideoFrameDataUrl();
+          if (dataUrl) {
+            if (!groqReferenceFrame) {
+              groqReferenceFrame = dataUrl;
+            }
+            groqLatestFrame = dataUrl;
+            framesSent++;
+            notifyState();
+          }
+        } catch (_e) {
+          framesSkipped++;
+        } finally {
+          frameEncodeInFlight = false;
+        }
+      }
+
+      sampleLocal();
+      frameTimer = setInterval(sampleLocal, 1000);
+    }
+
+    async function handleGroqSpokenQuestion(spokenText) {
+      if (status !== "active" || providerMode !== "groq") return;
+      var clean = (spokenText || "").trim();
+      if (clean.length < 2) {
+        startGroqLiveListening();
+        return;
+      }
+      if (/\b(stop sharing|stop screen sharing|exit live)\b/i.test(clean)) {
+        stop({ reason: "Live screen sharing stopped by voice command. Ordinary Voice Mode is active." });
+        return;
+      }
+
+      stopGroqRecognition();
+      CluezyVoice.stopSpeaking();
+      isThinkingTurn = true;
+      lastUserTranscript = clean;
+      notifyState();
+
+      // Grab the freshest live frame right as the user finishes speaking
+      var freshFrame = grabCurrentVideoFrameDataUrl() || groqLatestFrame;
+      if (!freshFrame) {
+        isThinkingTurn = false;
+        lastAssistantTranscript = "I can't see the shared screen frame yet. Try speaking again in a second.";
+        notifyState();
+        startGroqLiveListening();
+        return;
+      }
+      var prevFrame = groqReferenceFrame && groqReferenceFrame !== freshFrame ? groqReferenceFrame : null;
+
+      try {
+        var res = await API.submitGroqLiveScreenTurn({
+          spoken_text: clean,
+          current_frame_base64: freshFrame,
+          previous_frame_base64: prevFrame || undefined,
+          mime_type: "image/jpeg",
+          investigation_id: activeSessionOptions.investigationId || undefined,
+          current_question: activeSessionOptions.currentQuestion || undefined,
+          voice_lang: appState.voiceLang || "en-IN",
+          history: groqHistory.slice(-4),
+        });
+        if (status !== "active" || providerMode !== "groq") return;
+
+        // Advance reference frame so the NEXT "What changed?" compares against this moment
+        groqReferenceFrame = freshFrame;
+        groqLatestFrame = freshFrame;
+
+        var reply = (res && res.spoken_reply) || "I checked your live screen. Let me know what you'd like to verify next.";
+        groqHistory.push({ role: "user", text: clean });
+        groqHistory.push({ role: "assistant", text: reply });
+        if (groqHistory.length > 8) groqHistory = groqHistory.slice(-8);
+
+        isThinkingTurn = false;
+        lastAssistantTranscript = reply;
+        isModelSpeaking = true;
+        notifyState();
+
+        CluezyVoice.speakText(
+          reply,
+          function () {
+            isModelSpeaking = false;
+            notifyState();
+            if (status === "active" && providerMode === "groq") {
+              startGroqLiveListening();
+            }
+          },
+          true
+        );
+      } catch (err) {
+        isThinkingTurn = false;
+        isModelSpeaking = false;
+        // If Groq hits rate limit or service error, automatically attempt Gemini Live fallback while keeping screen stream alive!
+        if (err && (err.status === 429 || err.status === 503 || err.status === 502 || err.status === 504)) {
+          stopGroqRecognition();
+          if (frameTimer) {
+            clearInterval(frameTimer);
+            frameTimer = null;
+          }
+          try {
+            await connectGeminiLiveFallback(activeSessionOptions);
+            return;
+          } catch (_geminiErr) {
+            // Keep Groq Live listening ready if Gemini fallback is also unavailable
+            providerMode = "groq";
+            status = "active";
+            startGroqLocalFrameSampler();
+          }
+        }
+        lastError = "Live turn failed: " + ((err && err.message) || "Please try asking again.");
+        notifyState();
+        if (status === "active" && providerMode === "groq") {
+          startGroqLiveListening();
+        }
+      }
+    }
+
+    function startGroqLiveListening() {
+      if (status !== "active" || providerMode !== "groq" || isThinkingTurn || isModelSpeaking) return;
+      stopGroqRecognition();
+      groqAccFinal = "";
+      groqLiveInterim = "";
+
+      var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+      if (!SpeechRec) return;
+
+      try {
+        groqRecognition = new SpeechRec();
+        groqRecognition.continuous = true;
+        groqRecognition.interimResults = true;
+        groqRecognition.maxAlternatives = 1;
+        groqRecognition.lang = appState.voiceLang || "en-IN";
+
+        groqRecognition.onresult = function (event) {
+          if (status !== "active" || providerMode !== "groq" || isThinkingTurn || isModelSpeaking) return;
+          var fChunk = "";
+          var iChunk = "";
+          for (var i = event.resultIndex; i < event.results.length; i++) {
+            var item = event.results[i];
+            var tr = item[0] ? item[0].transcript : "";
+            if (item.isFinal) fChunk += tr + " ";
+            else iChunk += tr;
+          }
+          if (fChunk) {
+            var norm = CluezyVoice.normalizeTranscript(fChunk).trim();
+            if (norm) groqAccFinal = (groqAccFinal ? groqAccFinal + " " : "") + norm;
+          }
+          groqLiveInterim = CluezyVoice.normalizeTranscript(iChunk).trim();
+          var combined = (groqAccFinal + (groqLiveInterim ? " " + groqLiveInterim : "")).trim();
+          lastUserTranscript = combined;
+          notifyState();
+
+          if (groqSilenceTimer) clearTimeout(groqSilenceTimer);
+          if (combined.length >= 2) {
+            groqSilenceTimer = setTimeout(function () {
+              handleGroqSpokenQuestion(combined);
+            }, 1200);
+          }
+        };
+
+        groqRecognition.onerror = function (ev) {
+          if (ev && (ev.error === "not-allowed" || ev.error === "service-not-allowed")) {
+            stop({ reason: "Microphone permission denied during Live Screen Assist." });
+          }
+        };
+
+        groqRecognition.onend = function () {
+          if (status !== "active" || providerMode !== "groq" || isThinkingTurn || isModelSpeaking) return;
+          var combined = (groqAccFinal + (groqLiveInterim ? " " + groqLiveInterim : "")).trim();
+          if (combined.length >= 2) {
+            handleGroqSpokenQuestion(combined);
+            return;
+          }
+          groqRestartTimer = setTimeout(function () {
+            if (status === "active" && providerMode === "groq" && !isThinkingTurn && !isModelSpeaking) {
+              startGroqLiveListening();
+            }
+          }, 350);
+        };
+
+        groqRecognition.start();
+      } catch (_recErr) {}
+    }
+
+    function activateGroqLivePrimary(noticeText) {
+      providerMode = "groq";
+      status = "active";
+      isThinkingTurn = false;
+      isModelSpeaking = false;
+      groqLatestFrame = null;
+      groqReferenceFrame = null;
+      groqHistory = [];
+      lastError = null;
+      lastAssistantTranscript =
+        noticeText ||
+        "Live screen sharing active (Groq Vision). Move between apps and ask 'What changed?' or 'Did that fix it?'.";
+      startGroqLocalFrameSampler();
+      notifyState();
+      startGroqLiveListening();
+    }
+
+    async function connectGeminiLiveFallback(options) {
+      options = options || {};
+      status = "connecting";
+      providerMode = "gemini";
+      lastError = null;
+      notifyState();
+
+      var tokenData = await API.requestLiveToken({
+        investigation_id: options.investigationId || undefined,
+        current_question: options.currentQuestion || undefined,
+        voice_lang: appState.voiceLang || "en-IN",
+      });
+
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+
+      targetFps = Number(tokenData.frame_rate_hz) || 1.0;
+      var wsEndpoint =
+        tokenData.ws_url +
+        (tokenData.ws_url.indexOf("?") >= 0 ? "&" : "?") +
+        "access_token=" +
+        encodeURIComponent(tokenData.token);
+
+      ws = new WebSocket(wsEndpoint);
+
+      ws.onopen = function () {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        var setupMsg = {
+          setup: {
+            model: tokenData.model,
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+            },
+            systemInstruction: {
+              parts: [{ text: tokenData.system_instruction || "You are CLUEZY Live Screen Assist." }],
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+          },
+        };
+        ws.send(JSON.stringify(setupMsg));
+      };
+
+      ws.onmessage = function (ev) {
+        handleServerMessage(ev.data);
+      };
+
+      ws.onerror = function () {
+        if (!intentionalStop) {
+          stop({ reason: "Live Screen Assist connection error. Returned to ordinary Voice Mode." });
+        }
+      };
+
+      ws.onclose = function (ev) {
+        if (!intentionalStop) {
+          var closeReason = ev && ev.reason ? " (" + ev.reason + ")" : "";
+          stop({
+            reason: "Live Screen Assist disconnected" + closeReason + ". Ordinary Voice Mode restored.",
+          });
+        }
+      };
+    }
+
+    function playPcm24kBase64(b64Data) {
+      try {
+        var AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!playbackAudioCtx) {
+          playbackAudioCtx = new AudioCtx({ sampleRate: 24000 });
+          playbackCursorTime = playbackAudioCtx.currentTime;
+        }
+        if (playbackAudioCtx.state === "suspended") {
+          playbackAudioCtx.resume().catch(function () {});
+        }
+        var binary = atob(b64Data);
+        var byteLen = binary.length;
+        var bytes = new Uint8Array(byteLen);
+        for (var i = 0; i < byteLen; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        var int16 = new Int16Array(bytes.buffer, 0, Math.floor(byteLen / 2));
+        var float32 = new Float32Array(int16.length);
+        for (var j = 0; j < int16.length; j++) {
+          float32[j] = int16[j] / 32768;
+        }
+        var audioBuffer = playbackAudioCtx.createBuffer(1, float32.length, 24000);
+        audioBuffer.copyToChannel(float32, 0);
+
+        var source = playbackAudioCtx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(playbackAudioCtx.destination);
+
+        var now = playbackAudioCtx.currentTime;
+        if (playbackCursorTime < now) {
+          playbackCursorTime = now + 0.02;
+        }
+        source.start(playbackCursorTime);
+        playbackCursorTime += audioBuffer.duration;
+        activePlaybackSources.push(source);
+        isModelSpeaking = true;
+        notifyState();
+
+        source.onended = function () {
+          var idx = activePlaybackSources.indexOf(source);
+          if (idx >= 0) activePlaybackSources.splice(idx, 1);
+          if (activePlaybackSources.length === 0) {
+            isModelSpeaking = false;
+            notifyState();
+          }
+        };
+      } catch (_playErr) {}
+    }
+
+    function startFrameSampling() {
+      if (frameTimer) {
+        clearInterval(frameTimer);
+        frameTimer = null;
+      }
+      var intervalMs = Math.max(500, Math.round(1000 / Math.max(0.5, Math.min(targetFps || 1.0, 2.0))));
+
+      function sampleOneFrame() {
+        if (status !== "active" || !ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!captureVideo || captureVideo.readyState < 2 || !captureVideo.videoWidth) return;
+
+        // Backpressure protection: skip stale frames if WebSocket or encoder falls behind
+        if (frameEncodeInFlight || ws.bufferedAmount >= MAX_WS_BUFFERED_BYTES) {
+          framesSkipped++;
+          notifyState();
+          return;
+        }
+
+        frameEncodeInFlight = true;
+        try {
+          var maxDim = 1024;
+          var vw = captureVideo.videoWidth;
+          var vh = captureVideo.videoHeight;
+          var scale = Math.min(1, maxDim / Math.max(vw, vh));
+          var cw = Math.max(64, Math.round(vw * scale));
+          var ch = Math.max(64, Math.round(vh * scale));
+          if (!captureCanvas) {
+            captureCanvas = document.createElement("canvas");
+            captureCtx = captureCanvas.getContext("2d");
+          }
+          if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
+            captureCanvas.width = cw;
+            captureCanvas.height = ch;
+          }
+          captureCtx.drawImage(captureVideo, 0, 0, cw, ch);
+          var dataUrl = captureCanvas.toDataURL("image/jpeg", 0.72);
+          var commaIdx = dataUrl.indexOf(",");
+          var b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+
+          if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < MAX_WS_BUFFERED_BYTES) {
+            ws.send(
+              JSON.stringify({
+                realtimeInput: {
+                  video: {
+                    mimeType: "image/jpeg",
+                    data: b64,
+                  },
+                },
+              })
+            );
+            framesSent++;
+            notifyState();
+          } else {
+            framesSkipped++;
+            notifyState();
+          }
+        } catch (_frameErr) {
+          framesSkipped++;
+        } finally {
+          frameEncodeInFlight = false;
+        }
+      }
+
+      // Send an initial frame immediately so Gemini has live visual context right away
+      sampleOneFrame();
+      frameTimer = setInterval(sampleOneFrame, intervalMs);
+    }
+
+    function startMicStreaming() {
+      if (!micStream) return;
+      var AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      try {
+        micAudioCtx = new AudioCtx({ sampleRate: 16000 });
+      } catch (_rateErr) {
+        micAudioCtx = new AudioCtx();
+      }
+      if (micAudioCtx.state === "suspended") {
+        micAudioCtx.resume().catch(function () {});
+      }
+      micSourceNode = micAudioCtx.createMediaStreamSource(micStream);
+      micProcessorNode = micAudioCtx.createScriptProcessor(4096, 1, 1);
+      micProcessorNode.onaudioprocess = function (ev) {
+        if (status !== "active" || !ws || ws.readyState !== WebSocket.OPEN) return;
+        if (ws.bufferedAmount >= MAX_WS_BUFFERED_BYTES * 2) return;
+        var input = ev.inputBuffer.getChannelData(0);
+        var b64Pcm = float32ToInt16PcmBase64(input, micAudioCtx.sampleRate);
+        try {
+          ws.send(
+            JSON.stringify({
+              realtimeInput: {
+                audio: {
+                  mimeType: "audio/pcm;rate=16000",
+                  data: b64Pcm,
+                },
+              },
+            })
+          );
+        } catch (_sendErr) {}
+      };
+      micSourceNode.connect(micProcessorNode);
+      micProcessorNode.connect(micAudioCtx.destination);
+    }
+
+    function cleanupResources() {
+      stopGroqRecognition();
+      if (providerMode === "groq") {
+        CluezyVoice.stopSpeaking();
+      }
+      groqLatestFrame = null;
+      groqReferenceFrame = null;
+      groqHistory = [];
+      isThinkingTurn = false;
+
+      if (frameTimer) {
+        clearInterval(frameTimer);
+        frameTimer = null;
+      }
+      frameEncodeInFlight = false;
+
+      if (micProcessorNode) {
+        try {
+          micProcessorNode.disconnect();
+          micProcessorNode.onaudioprocess = null;
+        } catch (_e) {}
+        micProcessorNode = null;
+      }
+      if (micSourceNode) {
+        try {
+          micSourceNode.disconnect();
+        } catch (_e) {}
+        micSourceNode = null;
+      }
+      if (micAudioCtx) {
+        try {
+          micAudioCtx.close();
+        } catch (_e) {}
+        micAudioCtx = null;
+      }
+
+      interruptPlayback();
+      if (playbackAudioCtx) {
+        try {
+          playbackAudioCtx.close();
+        } catch (_e) {}
+        playbackAudioCtx = null;
+      }
+
+      if (ws) {
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
+        } catch (_e) {}
+        ws = null;
+      }
+
+      if (screenStream) {
+        try {
+          screenStream.getTracks().forEach(function (t) {
+            t.onended = null;
+            t.stop();
+          });
+        } catch (_e) {}
+        screenStream = null;
+      }
+      if (micStream) {
+        try {
+          micStream.getTracks().forEach(function (t) {
+            t.stop();
+          });
+        } catch (_e) {}
+        micStream = null;
+      }
+      if (captureVideo) {
+        try {
+          captureVideo.pause();
+          captureVideo.srcObject = null;
+        } catch (_e) {}
+        captureVideo = null;
+      }
+    }
+
+    function stop(options) {
+      options = options || {};
+      var wasRunning = status !== "off" || Boolean(screenStream) || Boolean(ws);
+      intentionalStop = true;
+      cleanupResources();
+      status = "off";
+      providerMode = "none";
+      isModelSpeaking = false;
+      if (options.reason) {
+        lastError = options.reason;
+      } else if (!options.preserveError) {
+        lastError = null;
+      }
+      notifyState();
+      if (wasRunning && options.resumeOrdinaryVoice !== false && typeof onResumeOrdinaryVoiceCb === "function") {
+        onResumeOrdinaryVoiceCb(options.reason || null);
+      }
+    }
+
+    async function handleServerMessage(rawData) {
+      try {
+        var text = rawData;
+        if (rawData instanceof Blob) {
+          text = await rawData.text();
+        }
+        var msg = JSON.parse(text);
+        if (msg.setupComplete) {
+          status = "active";
+          lastError = null;
+          startMicStreaming();
+          startFrameSampling();
+          notifyState();
+          return;
+        }
+        var sc = msg.serverContent;
+        if (!sc) return;
+
+        if (sc.interrupted) {
+          interruptPlayback();
+        }
+        if (sc.inputTranscription && sc.inputTranscription.text) {
+          lastUserTranscript = (lastUserTranscript + " " + sc.inputTranscription.text).trim().slice(-220);
+          notifyState();
+        }
+        if (sc.outputTranscription && sc.outputTranscription.text) {
+          lastAssistantTranscript = (lastAssistantTranscript + " " + sc.outputTranscription.text).trim().slice(-320);
+          notifyState();
+        }
+        if (sc.turnComplete) {
+          // Reset partial transcript accumulation on next user turn while keeping latest assistant answer visible
+          lastUserTranscript = "";
+          notifyState();
+        }
+        if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
+          sc.modelTurn.parts.forEach(function (part) {
+            if (part.inlineData && part.inlineData.data && String(part.inlineData.mimeType || "").indexOf("audio/pcm") === 0) {
+              playPcm24kBase64(part.inlineData.data);
+            } else if (part.text) {
+              lastAssistantTranscript = String(part.text).trim();
+              notifyState();
+            }
+          });
+        }
+      } catch (_parseErr) {}
+    }
+
+    async function start(options) {
+      options = options || {};
+      if (status !== "off") return;
+
+      var activeWin = options.gestureWindow || window;
+      var mediaDevices =
+        (activeWin && activeWin.navigator && activeWin.navigator.mediaDevices) ||
+        navigator.mediaDevices;
+
+      if (!mediaDevices || typeof mediaDevices.getDisplayMedia !== "function") {
+        lastError = "Live screen sharing is not supported in this browser. Ordinary Voice Mode stays active.";
+        notifyState();
+        return;
+      }
+
+      intentionalStop = false;
+      providerMode = "none";
+      activeSessionOptions = options;
+      lastError = null;
+      framesSent = 0;
+      framesSkipped = 0;
+      lastUserTranscript = "";
+      lastAssistantTranscript = "";
+      status = "connecting";
+      notifyState();
+
+      // 1. Request display capture immediately inside the user click gesture (audio disabled)
+      try {
+        screenStream = await mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 5, max: 15 } },
+          audio: false,
+        });
+      } catch (dispErr) {
+        status = "off";
+        if (dispErr && (dispErr.name === "NotAllowedError" || dispErr.name === "AbortError")) {
+          lastError = "Screen sharing was canceled or denied. Ordinary Voice Mode remains active.";
+        } else {
+          lastError = "Could not start screen capture: " + ((dispErr && dispErr.message) || "Unknown error");
+        }
+        cleanupResources();
+        notifyState();
+        return;
+      }
+
+      // Immediately watch the browser's native "Stop sharing" button
+      var videoTracks = screenStream.getVideoTracks();
+      if (!videoTracks.length) {
+        stop({ reason: "No video track returned from screen picker." });
+        return;
+      }
+      videoTracks[0].addEventListener("ended", function () {
+        if (!intentionalStop) {
+          stop({ reason: "Screen sharing ended from browser controls. Returned to ordinary Voice Mode." });
+        }
+      });
+
+      // Suspend ordinary Voice Mode BEFORE opening Live mic & WebSocket so there is only ONE pipeline
+      if (typeof onSuspendOrdinaryVoiceCb === "function") {
+        onSuspendOrdinaryVoiceCb();
+      }
+
+      try {
+        // Prepare offscreen video element for continuous frame sampling
+        captureVideo = document.createElement("video");
+        captureVideo.muted = true;
+        captureVideo.playsInline = true;
+        captureVideo.srcObject = screenStream;
+        await captureVideo.play();
+
+        var hasSpeechRec = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+        // 2. PRIMARY: Groq Vision Live Mode (instant startup, free Groq key)
+        if (hasSpeechRec && options.preferProvider !== "gemini") {
+          activateGroqLivePrimary(
+            "Live screen sharing active (Groq Vision primary). Move between apps and ask 'What changed?' or 'Did that fix it?'."
+          );
+          return;
+        }
+
+        // 3. FALLBACK: Gemini Live direct WebSocket session
+        await connectGeminiLiveFallback(options);
+      } catch (err) {
+        var msg = (err && err.message) || "Failed to connect Live Screen Assist.";
+        stop({ reason: msg });
+      }
+    }
+
+    return {
+      configureHooks: configureHooks,
+      isScreenCaptureSupported: isScreenCaptureSupported,
+      getStateSnapshot: getStateSnapshot,
+      start: start,
+      stop: stop,
+      interruptPlayback: interruptPlayback,
+      submitGroqSpokenQuestion: handleGroqSpokenQuestion,
+    };
+  })();
+
+  // ============================================================================
+  // HANDS-FREE VOICE MODE STATE MACHINE MODULE (Full + Floating PiP / Fallback)
   // States: "idle" -> "listening" -> "thinking" -> "speaking" -> "listening"
   // ============================================================================
   var CluezyVoiceMode = (function () {
@@ -654,6 +1516,11 @@
       window.SpeechRecognition || window.webkitSpeechRecognition || null;
     var state = "idle"; // "idle" | "listening" | "thinking" | "speaking"
     var isOpen = false;
+    var viewMode = "full"; // "full" | "floating"
+    var floatingHost = "none"; // "none" | "pip" | "dock"
+    var pipWindow = null;
+    var isExpandingFromPip = false;
+    var suspendedForLive = false;
     var vmRecognition = null;
     var accumulatedFinal = "";
     var liveInterim = "";
@@ -666,12 +1533,25 @@
     var SILENCE_AUTO_SEND_MS = 1500;
     var CANCEL_WINDOW_MS = 1100;
     var vmErrorMessage = null;
+    var floatingNotice = null; // { type: "info"|"error"|"success", text: string }
     var inRunbookStepFlow = false;
     var fallbackLangOverride = null;
     var micPermissionVerified = false;
 
+    // On-demand single-frame screenshot preview state (strictly separate from Live Screen Assist)
+    var pendingScreenshot = null; // { dataUrl, mimeType, filename, width, height, byteEstimate, note }
+    var isAnalyzingScreenshot = false;
+
     function isSupported() {
       return Boolean(SpeechRecognition) && CluezyVoice.isSynthesisSupported();
+    }
+
+    function isDocumentPiPSupported() {
+      return Boolean(
+        typeof window !== "undefined" &&
+          window.documentPictureInPicture &&
+          typeof window.documentPictureInPicture.requestWindow === "function"
+      );
     }
 
     function getState() {
@@ -680,6 +1560,83 @@
 
     function getIsOpen() {
       return isOpen;
+    }
+
+    function isFloating() {
+      return isOpen && viewMode === "floating";
+    }
+
+    function getActiveFloatingDoc() {
+      if (floatingHost === "pip" && pipWindow && !pipWindow.closed && pipWindow.document) {
+        return pipWindow.document;
+      }
+      return document;
+    }
+
+    function getActiveFloatingWindow() {
+      if (floatingHost === "pip" && pipWindow && !pipWindow.closed) {
+        return pipWindow;
+      }
+      return window;
+    }
+
+    function getFloatingPanelStylesCSS() {
+      return [
+        "*{box-sizing:border-box;margin:0;padding:0;}",
+        "html,body{margin:0;padding:0;width:100%;height:100%;font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#F8FAF9;color:#13251E;-webkit-font-smoothing:antialiased;}",
+        ".cluezy-fp-root{display:flex;flex-direction:column;height:100%;max-height:100%;background:#F8FAF9;color:#13251E;font-family:Inter,system-ui,-apple-system,sans-serif;}",
+        ".cluezy-fp-header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:#FFFFFF;border-bottom:1px solid #E2E8F0;flex-shrink:0;}",
+        ".cluezy-fp-brand{display:flex;align-items:center;gap:8px;min-width:0;}",
+        ".cluezy-fp-dot{width:10px;height:10px;border-radius:50%;background:#145C38;flex-shrink:0;}",
+        ".cluezy-fp-root[data-fp-state='listening'] .cluezy-fp-dot{background:#16A34A;box-shadow:0 0 0 3px rgba(22,163,74,0.22);}",
+        ".cluezy-fp-root[data-fp-state='speaking'] .cluezy-fp-dot{background:#145C38;}",
+        ".cluezy-fp-root[data-fp-state='thinking'] .cluezy-fp-dot{background:#D97706;}",
+        ".cluezy-fp-root[data-fp-live='true'] .cluezy-fp-dot{background:#DC2626;box-shadow:0 0 0 3px rgba(220,38,38,0.2);}",
+        ".cluezy-fp-title{font-size:13px;font-weight:700;color:#13251E;white-space:nowrap;}",
+        ".cluezy-fp-status-pill{font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px;background:#ECF6E8;color:#145C38;border:1px solid #C6E3CE;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px;}",
+        ".cluezy-fp-live-banner{display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:#145C38;color:#FFFFFF;font-size:12px;font-weight:600;flex-shrink:0;}",
+        ".cluezy-fp-live-banner.visible{display:flex;}",
+        ".cluezy-fp-live-dot{width:8px;height:8px;border-radius:50%;background:#4ADE80;display:inline-block;margin-right:6px;}",
+        ".cluezy-fp-live-meta{font-size:11px;opacity:0.9;font-weight:500;}",
+        ".cluezy-fp-body{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px;}",
+        ".cluezy-fp-card{background:#FFFFFF;border:1px solid #E2E8F0;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;}",
+        ".cluezy-fp-summary{font-size:12px;color:#475569;line-height:1.4;font-weight:500;}",
+        ".cluezy-fp-question{font-size:15px;font-weight:600;color:#13251E;line-height:1.4;}",
+        ".cluezy-fp-cmd-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#F1F5F9;border:1px solid #CBD5E1;border-radius:8px;padding:6px 8px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#0F172A;}",
+        ".cluezy-fp-cmd-copy{background:#FFFFFF;border:1px solid #CBD5E1;border-radius:6px;padding:3px 8px;font-size:11px;font-weight:600;cursor:pointer;color:#13251E;flex-shrink:0;}",
+        ".cluezy-fp-options{display:flex;flex-wrap:wrap;gap:6px;}",
+        ".cluezy-fp-opt{background:#FFFFFF;border:1px solid #CBD5E1;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:500;color:#13251E;cursor:pointer;}",
+        ".cluezy-fp-opt:hover{border-color:#145C38;color:#145C38;background:#ECF6E8;}",
+        ".cluezy-fp-transcript{font-size:12px;color:#334155;background:#F1F5F9;border-radius:8px;padding:8px 10px;line-height:1.4;min-height:34px;}",
+        ".cluezy-fp-notice{display:none;font-size:12px;line-height:1.4;padding:8px 10px;border-radius:8px;border:1px solid #CBD5E1;background:#FFFFFF;color:#334155;}",
+        ".cluezy-fp-notice.visible{display:block;}",
+        ".cluezy-fp-notice.error{background:#FEF2F2;border-color:#FECACA;color:#991B1B;}",
+        ".cluezy-fp-notice.success{background:#ECF6E8;border-color:#BBF7D0;color:#145C38;}",
+        ".cluezy-fp-preview{display:none;flex-direction:column;gap:8px;background:#FFFFFF;border:1.5px solid #145C38;border-radius:10px;padding:10px;}",
+        ".cluezy-fp-preview.visible{display:flex;}",
+        ".cluezy-fp-preview-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:600;color:#145C38;}",
+        ".cluezy-fp-preview-img{width:100%;max-height:150px;object-fit:contain;border-radius:6px;background:#0F172A;border:1px solid #E2E8F0;}",
+        ".cluezy-fp-preview-note{width:100%;border:1px solid #CBD5E1;border-radius:6px;padding:6px 8px;font-size:12px;font-family:inherit;color:#13251E;}",
+        ".cluezy-fp-preview-actions{display:flex;gap:8px;}",
+        ".cluezy-fp-controls{padding:10px 12px;background:#FFFFFF;border-top:1px solid #E2E8F0;display:flex;flex-direction:column;gap:8px;flex-shrink:0;}",
+        ".cluezy-fp-btn-row{display:flex;gap:6px;flex-wrap:wrap;}",
+        ".cluezy-fp-btn{flex:1;min-width:86px;min-height:36px;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:6px 10px;border-radius:8px;border:1px solid #CBD5E1;background:#FFFFFF;color:#13251E;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;}",
+        ".cluezy-fp-btn:hover:not(:disabled){border-color:#145C38;background:#F8FAF9;}",
+        ".cluezy-fp-btn:disabled{opacity:0.55;cursor:not-allowed;}",
+        ".cluezy-fp-btn-primary{background:#145C38;border-color:#145C38;color:#FFFFFF;}",
+        ".cluezy-fp-btn-primary:hover:not(:disabled){background:#0F4A2D;border-color:#0F4A2D;}",
+        ".cluezy-fp-btn-danger{background:#FEF2F2;border-color:#FCA5A5;color:#B91C1C;}",
+        ".cluezy-fp-btn-danger:hover:not(:disabled){background:#FEE2E2;border-color:#EF4444;}",
+        ".cluezy-fp-btn-live-on{background:#DC2626;border-color:#DC2626;color:#FFFFFF;}",
+        ".cluezy-fp-btn-live-on:hover:not(:disabled){background:#B91C1C;border-color:#B91C1C;}",
+        ".cluezy-fp-fallback-row{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#64748B;}",
+        ".cluezy-fp-link-btn{background:transparent;border:none;color:#145C38;font-size:11px;font-weight:600;cursor:pointer;text-decoration:underline;padding:2px 0;font-family:inherit;}",
+      ].join("\n");
+    }
+
+    function setFloatingNotice(type, text) {
+      floatingNotice = text ? { type: type || "info", text: text } : null;
+      updateFloatingPanelDOM();
     }
 
     function clearTimers() {
@@ -713,7 +1670,45 @@
     function transitionTo(newState) {
       state = newState;
       updateOverlayDOM();
+      updateFloatingPanelDOM();
     }
+
+    // Wire Live Screen Assist hooks so Live mode uses ONE mic-to-response pipeline
+    CluezyLiveAssist.configureHooks({
+      onStateChange: function (snap) {
+        if (snap.lastError) {
+          floatingNotice = { type: "error", text: snap.lastError };
+        } else if (snap.isActive) {
+          floatingNotice = null;
+        }
+        updateOverlayDOM();
+        updateFloatingPanelDOM();
+      },
+      onSuspendOrdinaryVoice: function () {
+        suspendedForLive = true;
+        // Keep screenshot preview/upload flow completely out of Live Screen Assist
+        pendingScreenshot = null;
+        isAnalyzingScreenshot = false;
+        clearTimers();
+        stopRecognitionInstance();
+        CluezyVoice.stopSpeaking();
+        accumulatedFinal = "";
+        liveInterim = "";
+        updateOverlayDOM();
+        updateFloatingPanelDOM();
+      },
+      onResumeOrdinaryVoice: function (reason) {
+        suspendedForLive = false;
+        if (reason) {
+          floatingNotice = { type: "info", text: reason };
+        }
+        if (isOpen) {
+          startListeningState();
+        }
+        updateOverlayDOM();
+        updateFloatingPanelDOM();
+      },
+    });
 
     /**
      * Fuzzy-match spoken answer to available quick-reply option labels.
@@ -733,7 +1728,7 @@
         }
       }
 
-      // 2. Affirmative synonyms (yes / yeah / yep / yup / working / opens / han / haan)
+      // 2. Affirmative synonyms
       var isAffirmative = /\b(yes|yeah|yep|yup|sure|working|works|opens|opened|reachable|replies|green|white|normal|resolved|fixed|हाँ|हां|जी)\b/i.test(clean) &&
         !/\b(not|no|doesn't|does not|can't|cannot|नहीं)\b/i.test(clean);
       if (isAffirmative) {
@@ -747,7 +1742,7 @@
         if (posMatch) return posMatch;
       }
 
-      // 3. Negative synonyms (no / nope / nah / not working / doesn't open / nahi)
+      // 3. Negative synonyms
       var isNegative = /\b(no|nope|nah|not working|doesn't|does not|timed out|unreachable|down|red|orange|blinking|still not|नहीं|ना)\b/i.test(clean);
       if (isNegative) {
         var negMatch = options.find(function (o) {
@@ -757,7 +1752,7 @@
         if (negMatch) return negMatch;
       }
 
-      // 4. Uncertain / help synonyms (not sure / don't know / help)
+      // 4. Uncertain / help synonyms
       var isUncertain = /\b(not sure|don't know|do not know|unsure|skip|cannot access|पता नहीं)\b/i.test(clean);
       if (isUncertain) {
         var uncMatch = options.find(function (o) {
@@ -823,17 +1818,21 @@
       return [];
     }
 
-    /**
-     * Handle special voice commands during Voice Mode:
-     * - "read the steps": reads checks one at a time, then waits for "done", "next", or "didn't work".
-     * - "repeat": repeats `presentation.spoken`.
-     * - "stop", "exit voice mode"
-     * Returns true if handled as a command.
-     */
+    function getCurrentQuestionTextForContext() {
+      var latest = getLatestQuickReplies();
+      if (latest.presentation && latest.presentation.question && latest.presentation.question.text) {
+        return latest.presentation.question.text;
+      }
+      if (latest.message && latest.message.content) {
+        var paras = String(latest.message.content).split("\n\n");
+        return paras[paras.length - 1] || latest.message.content;
+      }
+      return "Describe your technical issue to begin troubleshooting.";
+    }
+
     function handleVoiceCommandIfMatched(spoken) {
       var low = spoken.toLowerCase().replace(/[.,!?]/g, "").trim();
 
-      // Exit commands
       if (/\b(exit voice mode|close voice mode|stop voice mode|quit voice mode|बंद करो)\b/i.test(low) || low === "exit" || low === "close") {
         closeOverlay();
         return true;
@@ -847,7 +1846,6 @@
 
       var steps = getCurrentTurnChecksList();
 
-      // "read the steps" command: read check 1 of N, then wait for "done", "next", or "didn't work"
       if (/\b(read the steps|read steps|read the checks|read checks|चरण पढ़ें)\b/i.test(low)) {
         if (steps.length > 0) {
           inRunbookStepFlow = true;
@@ -882,12 +1880,10 @@
 
         if (/\b(didn't work|did not work|still not working|not working|failed|काम नहीं किया)\b/i.test(low)) {
           inRunbookStepFlow = false;
-          // Let normal turn submission handle "Still not working"
           return false;
         }
       }
 
-      // "repeat" repeats presentation.spoken
       if (/\b(repeat|say that again|repeat question|फिर से बोलो|दोहराएं)\b/i.test(low) && low.split(/\s+/).length <= 4) {
         inRunbookStepFlow = false;
         speakCurrentContextPrompt();
@@ -911,8 +1907,7 @@
     }
 
     function speakInVoiceMode(textToRead) {
-      if (!isOpen) return;
-      // CRITICAL: Stop recognition BEFORE speaking to prevent echo feedback loop
+      if (!isOpen || suspendedForLive) return;
       clearTimers();
       stopRecognitionInstance();
       transitionTo("speaking");
@@ -920,16 +1915,17 @@
       CluezyVoice.speakText(
         textToRead,
         function () {
-          if (!isOpen) return;
+          if (!isOpen || suspendedForLive) return;
           if (state === "speaking") {
             startListeningState();
           }
         },
-        true // forceSpeak = true inside Voice Mode regardless of header read-aloud toggle
+        true
       );
     }
 
     function speakCurrentContextPrompt() {
+      if (suspendedForLive) return;
       var inv = appState.currentInvestigation;
       if (!inv || !Array.isArray(inv.messages) || inv.messages.length === 0) {
         var welcome =
@@ -944,7 +1940,6 @@
       if (latest.message) {
         var msgId = latest.message.id || latest.message.content;
         appState.lastSpokenMessageId = msgId;
-        // Speak ONLY presentation.spoken (plus "I've put N checks on screen." if checks exist and aren't mentioned)
         var spokenOnly = CluezyVoice.buildSpokenTextForMessage(latest.message);
         speakInVoiceMode(spokenOnly);
       } else {
@@ -953,7 +1948,7 @@
     }
 
     function startListeningState(preserveTranscript) {
-      if (!isOpen) return;
+      if (!isOpen || suspendedForLive) return;
       if (!preserveTranscript) {
         clearTimers();
         accumulatedFinal = "";
@@ -982,10 +1977,11 @@
           retryCount = 0;
           vmErrorMessage = null;
           updateOverlayDOM();
+          updateFloatingPanelDOM();
         };
 
         vmRecognition.onresult = function (event) {
-          if (!isOpen || state !== "listening") return;
+          if (!isOpen || state !== "listening" || suspendedForLive) return;
           var finalChunk = "";
           var interimChunk = "";
 
@@ -1007,15 +2003,14 @@
           }
           liveInterim = CluezyVoice.normalizeTranscript(interimChunk).trim();
 
-          // Reset silence timer on every speech activity
           if (silenceTimer) clearTimeout(silenceTimer);
           if (cancelWindowTimer) clearTimeout(cancelWindowTimer);
           isCancelWindowActive = false;
 
           var combined = (accumulatedFinal + (liveInterim ? " " + liveInterim : "")).trim();
           updateOverlayDOM();
+          updateFloatingPanelDOM();
 
-          // Schedule auto-send after ~1.5s of silence if meaningful speech (>= 2 chars) exists
           if (combined.length >= 2) {
             silenceTimer = setTimeout(function () {
               triggerAutoSendWithCancelWindow();
@@ -1024,11 +2019,12 @@
         };
 
         vmRecognition.onerror = function (event) {
-          if (!isOpen) return;
+          if (!isOpen || suspendedForLive) return;
           var err = event.error;
           if (err === "not-allowed" || err === "service-not-allowed") {
             vmErrorMessage = "Microphone permission denied. Exiting Voice Mode…";
             updateOverlayDOM();
+            updateFloatingPanelDOM();
             setTimeout(function () {
               appState.speechErrorMessage = "Microphone permission denied. Please allow microphone access.";
               closeOverlay();
@@ -1041,32 +2037,29 @@
             return;
           }
           if (err === "no-speech" || err === "aborted") {
-            // Normal silence timeout in Chrome; onend will handle auto-restart
             return;
           }
           retryCount++;
           if (retryCount > MAX_RETRIES) {
-            vmErrorMessage = "Voice recognition unavailable after multiple retries. Exiting…";
+            vmErrorMessage = "Voice recognition paused after retries. Tap Interrupt or Speak to retry.";
+            setFloatingNotice("error", vmErrorMessage);
             updateOverlayDOM();
-            setTimeout(function () {
-              closeOverlay();
-            }, 1800);
+            updateFloatingPanelDOM();
           }
         };
 
         vmRecognition.onend = function () {
-          if (!isOpen || state !== "listening" || isCancelWindowActive) return;
+          if (!isOpen || state !== "listening" || isCancelWindowActive || suspendedForLive) return;
 
-          // Flush any lingering interim words captured right before Chrome closed the audio stream
           if (liveInterim) {
             accumulatedFinal = (accumulatedFinal ? accumulatedFinal + " " : "") + liveInterim;
             liveInterim = "";
             updateOverlayDOM();
+            updateFloatingPanelDOM();
           }
 
           var capturedSoFar = (accumulatedFinal || "").trim();
           if (capturedSoFar.length >= 2) {
-            // User already spoke meaningful text before onend fired; trigger auto-send instead of wiping transcript
             if (silenceTimer) {
               clearTimeout(silenceTimer);
               silenceTimer = null;
@@ -1075,15 +2068,22 @@
             return;
           }
 
-          // Auto-restart recognition on Chrome's silent end/timeout with exponential backoff
           if (retryCount <= MAX_RETRIES) {
             var delay = Math.min(2000, 250 * Math.pow(1.6, retryCount));
             retryCount++;
             restartTimer = setTimeout(function () {
-              if (isOpen && state === "listening" && !isCancelWindowActive) {
+              if (isOpen && state === "listening" && !isCancelWindowActive && !suspendedForLive) {
                 startListeningState(true);
               }
             }, delay);
+          } else if (viewMode === "floating") {
+            // In floating mode, keep the panel open and allow silent idle retry without killing the session
+            retryCount = 0;
+            restartTimer = setTimeout(function () {
+              if (isOpen && state === "listening" && !isCancelWindowActive && !suspendedForLive) {
+                startListeningState(true);
+              }
+            }, 3000);
           } else {
             vmErrorMessage = "Voice session timed out due to inactivity.";
             updateOverlayDOM();
@@ -1099,15 +2099,14 @@
         if (retryCount > MAX_RETRIES) {
           vmErrorMessage = "Could not start microphone recognition.";
           updateOverlayDOM();
-          setTimeout(closeOverlay, 1600);
+          updateFloatingPanelDOM();
         }
       }
     }
 
     function triggerAutoSendWithCancelWindow() {
-      if (!isOpen || state !== "listening") return;
+      if (!isOpen || state !== "listening" || suspendedForLive) return;
       var fullText = (accumulatedFinal + (liveInterim ? " " + liveInterim : "")).trim();
-      // Ignore empty or very short noise (< 2 chars)
       if (!fullText || fullText.length < 2) {
         return;
       }
@@ -1115,6 +2114,7 @@
       stopRecognitionInstance();
       isCancelWindowActive = true;
       updateOverlayDOM();
+      updateFloatingPanelDOM();
 
       cancelWindowTimer = setTimeout(function () {
         isCancelWindowActive = false;
@@ -1135,11 +2135,10 @@
     }
 
     async function submitVoiceTurn(spokenText) {
-      if (!isOpen) return;
+      if (!isOpen || suspendedForLive) return;
       clearTimers();
       stopRecognitionInstance();
 
-      // 1. Check voice navigation/runbook commands first
       if (handleVoiceCommandIfMatched(spokenText)) {
         return;
       }
@@ -1165,7 +2164,6 @@
           }
           await startNewInvestigation(spokenText, null);
         } else {
-          // Fuzzy-match against current quick-reply options
           var latest = getLatestQuickReplies();
           var matchedOpt = matchQuickReplyOption(spokenText, latest.options);
           if (matchedOpt) {
@@ -1180,29 +2178,730 @@
           }
         }
 
-        if (!isOpen) return;
+        if (!isOpen || suspendedForLive) return;
         speakCurrentContextPrompt();
       } catch (err) {
         appState.isSubmitting = false;
-        if (!isOpen) return;
+        if (!isOpen || suspendedForLive) return;
         speakInVoiceMode("Sorry, there was a connection issue. Please try saying that again.");
+      }
+    }
+
+    // --------------------------------------------------------------------------
+    // ON-DEMAND SINGLE-FRAME SCREENSHOT CAPTURE, PREVIEW & VISION ANALYSIS
+    // --------------------------------------------------------------------------
+    function encodeCanvasFromImageSource(source, srcWidth, srcHeight) {
+      var maxDim = 1280;
+      var scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight, 1));
+      var w = Math.max(64, Math.round(srcWidth * scale));
+      var h = Math.max(64, Math.round(srcHeight * scale));
+      var canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      var ctx = canvas.getContext("2d");
+      ctx.drawImage(source, 0, 0, w, h);
+      var dataUrl = canvas.toDataURL("image/jpeg", 0.84);
+      var byteEst = Math.round(((dataUrl.length - dataUrl.indexOf(",") - 1) * 3) / 4);
+      return { dataUrl: dataUrl, mimeType: "image/jpeg", width: w, height: h, byteEstimate: byteEst };
+    }
+
+    async function captureSingleScreenshotFromPicker() {
+      if (CluezyLiveAssist.getStateSnapshot().isActive || CluezyLiveAssist.getStateSnapshot().isConnecting) {
+        setFloatingNotice("info", "Stop live screen sharing first to use one-shot screenshot preview.");
+        return;
+      }
+      var activeWin = getActiveFloatingWindow();
+      var mediaDevices =
+        (activeWin && activeWin.navigator && activeWin.navigator.mediaDevices) ||
+        navigator.mediaDevices;
+
+      if (!mediaDevices || typeof mediaDevices.getDisplayMedia !== "function") {
+        setFloatingNotice("info", "Screen capture is unavailable in this browser. Use Upload screenshot below.");
+        triggerUploadScreenshotFallback();
+        return;
+      }
+
+      setFloatingNotice("info", "Select a screen or window to capture one frame…");
+      var stream = null;
+      try {
+        // Request screen capture from user click with audio disabled
+        stream = await mediaDevices.getDisplayMedia({ video: true, audio: false });
+        var video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        await video.play();
+
+        // Wait one animation frame for video dimensions to populate reliably
+        await new Promise(function (resolve) {
+          var waited = 0;
+          function checkReady() {
+            if (video.videoWidth > 0 && video.videoHeight > 0) {
+              resolve();
+            } else if (waited > 20) {
+              resolve();
+            } else {
+              waited++;
+              setTimeout(checkReady, 50);
+            }
+          }
+          checkReady();
+        });
+
+        if (!video.videoWidth || !video.videoHeight) {
+          throw new Error("Captured video frame was empty.");
+        }
+
+        var encoded = encodeCanvasFromImageSource(video, video.videoWidth, video.videoHeight);
+        // Stop ALL capture tracks immediately after capturing one frame!
+        stream.getTracks().forEach(function (t) {
+          t.stop();
+        });
+        stream = null;
+        video.pause();
+        video.srcObject = null;
+
+        pendingScreenshot = {
+          dataUrl: encoded.dataUrl,
+          mimeType: encoded.mimeType,
+          filename: "screen-capture-" + Date.now() + ".jpg",
+          width: encoded.width,
+          height: encoded.height,
+          byteEstimate: encoded.byteEstimate,
+          note: "",
+        };
+        setFloatingNotice("success", "Frame captured and capture stopped. Review preview, then click Analyze or Discard.");
+        updateFloatingPanelDOM();
+      } catch (capErr) {
+        if (stream) {
+          try {
+            stream.getTracks().forEach(function (t) {
+              t.stop();
+            });
+          } catch (_e) {}
+        }
+        if (capErr && (capErr.name === "NotAllowedError" || capErr.name === "AbortError")) {
+          setFloatingNotice("info", "Screen capture was canceled or denied. Voice session stays active — you can retry or use Upload screenshot.");
+        } else {
+          setFloatingNotice("error", "Could not capture screen: " + ((capErr && capErr.message) || "Unknown error") + ". Try Upload screenshot.");
+        }
+        updateFloatingPanelDOM();
+      }
+    }
+
+    function triggerUploadScreenshotFallback() {
+      var hostDoc = getActiveFloatingDoc();
+      var fileInp = hostDoc.getElementById("cluezy-fp-upload-input");
+      if (fileInp) {
+        fileInp.value = "";
+        fileInp.click();
+      }
+    }
+
+    function handleUploadedScreenshotFile(file) {
+      if (!file) return;
+      if (!file.type || file.type.indexOf("image/") !== 0) {
+        setFloatingNotice("error", "Please select a PNG, JPEG, or WebP image file.");
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        var img = new Image();
+        img.onload = function () {
+          var encoded = encodeCanvasFromImageSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+          pendingScreenshot = {
+            dataUrl: encoded.dataUrl,
+            mimeType: encoded.mimeType,
+            filename: file.name || "uploaded-screenshot.jpg",
+            width: encoded.width,
+            height: encoded.height,
+            byteEstimate: encoded.byteEstimate,
+            note: "",
+          };
+          setFloatingNotice("success", "Image loaded. Review preview and click Analyze to send.");
+          updateFloatingPanelDOM();
+        };
+        img.onerror = function () {
+          setFloatingNotice("error", "Could not decode selected image file.");
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function discardPendingScreenshot() {
+      pendingScreenshot = null;
+      isAnalyzingScreenshot = false;
+      setFloatingNotice("info", "Screenshot discarded. Nothing was uploaded.");
+      updateFloatingPanelDOM();
+    }
+
+    async function analyzeApprovedScreenshot() {
+      if (!pendingScreenshot || isAnalyzingScreenshot) return;
+      var shot = pendingScreenshot;
+      var hostDoc = getActiveFloatingDoc();
+      var noteEl = hostDoc.getElementById("cluezy-fp-preview-note");
+      var userNote = noteEl ? (noteEl.value || "").trim() : (shot.note || "").trim();
+
+      isAnalyzingScreenshot = true;
+      setFloatingNotice("info", "Analyzing approved screenshot with vision model…");
+      // Stop recognition while uploading/thinking so we don't accidentally send noise
+      clearTimers();
+      stopRecognitionInstance();
+      CluezyVoice.stopSpeaking();
+      transitionTo("thinking");
+
+      var inv = appState.currentInvestigation;
+      var isNew =
+        !inv ||
+        !Array.isArray(inv.messages) ||
+        inv.messages.length === 0 ||
+        inv.status === "resolved";
+      var latest = getLatestQuickReplies();
+      var currentQ = getCurrentQuestionTextForContext();
+
+      try {
+        var res = await API.analyzeScreenshot(isNew ? null : inv.reference_id, {
+          image_base64: shot.dataUrl,
+          mime_type: shot.mimeType,
+          user_prompt: userNote || undefined,
+          current_question: currentQ,
+          question_id: latest.questionId || undefined,
+          filename: shot.filename,
+        });
+
+        pendingScreenshot = null;
+        isAnalyzingScreenshot = false;
+        if (res && res.investigation) {
+          appState.currentInvestigation = res.investigation;
+          renderInvestigationView();
+        }
+        var bytesKb = res && res.image_bytes_received ? Math.max(1, Math.round(res.image_bytes_received / 1024)) : 0;
+        var modelInfo = res && res.model_used ? " (" + res.model_used + ", " + bytesKb + " KB)" : "";
+        setFloatingNotice("success", "Screenshot analyzed" + modelInfo + ".");
+
+        if (isOpen && !suspendedForLive) {
+          speakCurrentContextPrompt();
+        }
+      } catch (err) {
+        isAnalyzingScreenshot = false;
+        setFloatingNotice("error", "Analysis failed: " + ((err && err.message) || "Please try again.") + " Voice session stays active.");
+        if (isOpen && !suspendedForLive) {
+          startListeningState();
+        }
+      }
+    }
+
+    // --------------------------------------------------------------------------
+    // FLOATING PANEL HOSTING (Document Picture-in-Picture + In-Page Fallback Dock)
+    // --------------------------------------------------------------------------
+    function createFloatingPanelElement(targetDoc) {
+      var root = targetDoc.createElement("div");
+      root.id = "cluezy-vm-floating-panel";
+      root.className = "cluezy-fp-root";
+      root.setAttribute("data-fp-state", state);
+      root.setAttribute("data-fp-live", "false");
+
+      root.innerHTML =
+        '<div class="cluezy-fp-header">' +
+          '<div class="cluezy-fp-brand">' +
+            '<span class="cluezy-fp-dot" aria-hidden="true"></span>' +
+            '<span class="cluezy-fp-title">CLUEZY Voice</span>' +
+          '</div>' +
+          '<span class="cluezy-fp-status-pill" id="cluezy-fp-status-pill">Ready</span>' +
+        '</div>' +
+        '<div class="cluezy-fp-live-banner" id="cluezy-fp-live-banner" role="status" aria-live="polite">' +
+          '<span><span class="cluezy-fp-live-dot"></span>Screen sharing active</span>' +
+          '<span class="cluezy-fp-live-meta" id="cluezy-fp-live-meta">1 FPS</span>' +
+        '</div>' +
+        '<div class="cluezy-fp-body">' +
+          '<div class="cluezy-fp-notice" id="cluezy-fp-notice" role="status"></div>' +
+          '<div class="cluezy-fp-card">' +
+            '<div class="cluezy-fp-summary" id="cluezy-fp-summary"></div>' +
+            '<div class="cluezy-fp-question" id="cluezy-fp-question"></div>' +
+            '<div class="cluezy-fp-cmd-row" id="cluezy-fp-cmd-row" style="display:none;">' +
+              '<code id="cluezy-fp-cmd-code" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></code>' +
+              '<button type="button" class="cluezy-fp-cmd-copy" id="cluezy-fp-cmd-copy">Copy</button>' +
+            '</div>' +
+            '<div class="cluezy-fp-options" id="cluezy-fp-options"></div>' +
+          '</div>' +
+          '<div class="cluezy-fp-preview" id="cluezy-fp-preview">' +
+            '<div class="cluezy-fp-preview-head">' +
+              '<span>Screenshot preview (not uploaded yet)</span>' +
+              '<span id="cluezy-fp-preview-size"></span>' +
+            '</div>' +
+            '<img class="cluezy-fp-preview-img" id="cluezy-fp-preview-img" alt="Captured screenshot preview" />' +
+            '<input type="text" class="cluezy-fp-preview-note" id="cluezy-fp-preview-note" placeholder="Optional question about this screen…" />' +
+            '<div class="cluezy-fp-preview-actions">' +
+              '<button type="button" class="cluezy-fp-btn cluezy-fp-btn-primary" id="cluezy-fp-analyze-btn">Analyze</button>' +
+              '<button type="button" class="cluezy-fp-btn" id="cluezy-fp-discard-btn">Discard</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="cluezy-fp-transcript" id="cluezy-fp-transcript"></div>' +
+        '</div>' +
+        '<div class="cluezy-fp-controls">' +
+          '<div class="cluezy-fp-btn-row">' +
+            '<button type="button" class="cluezy-fp-btn" id="cluezy-fp-interrupt-btn">Interrupt speech</button>' +
+            '<button type="button" class="cluezy-fp-btn" id="cluezy-fp-expand-btn">Expand</button>' +
+            '<button type="button" class="cluezy-fp-btn cluezy-fp-btn-danger" id="cluezy-fp-stop-btn">Stop voice</button>' +
+          '</div>' +
+          '<div class="cluezy-fp-btn-row">' +
+            '<button type="button" class="cluezy-fp-btn" id="cluezy-fp-share-shot-btn">Share screenshot</button>' +
+            '<button type="button" class="cluezy-fp-btn cluezy-fp-btn-primary" id="cluezy-fp-live-toggle-btn">Start live screen sharing</button>' +
+          '</div>' +
+          '<div class="cluezy-fp-fallback-row">' +
+            '<span id="cluezy-fp-host-label">Floating panel</span>' +
+            '<button type="button" class="cluezy-fp-link-btn" id="cluezy-fp-upload-shot-btn">Upload screenshot</button>' +
+          '</div>' +
+          '<input type="file" id="cluezy-fp-upload-input" accept="image/png,image/jpeg,image/webp" style="display:none;" />' +
+        '</div>';
+
+      // Bind panel controls
+      var interruptBtn = root.querySelector("#cluezy-fp-interrupt-btn");
+      if (interruptBtn) {
+        interruptBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          var liveSnap = CluezyLiveAssist.getStateSnapshot();
+          if (liveSnap.isActive) {
+            CluezyLiveAssist.interruptPlayback();
+          } else {
+            CluezyVoice.stopSpeaking();
+            clearTimers();
+            startListeningState();
+          }
+        });
+      }
+
+      var expandBtn = root.querySelector("#cluezy-fp-expand-btn");
+      if (expandBtn) {
+        expandBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          expandFromFloating();
+        });
+      }
+
+      var stopBtn = root.querySelector("#cluezy-fp-stop-btn");
+      if (stopBtn) {
+        stopBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          closeOverlay();
+        });
+      }
+
+      var shareShotBtn = root.querySelector("#cluezy-fp-share-shot-btn");
+      if (shareShotBtn) {
+        shareShotBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          captureSingleScreenshotFromPicker();
+        });
+      }
+
+      var uploadBtn = root.querySelector("#cluezy-fp-upload-shot-btn");
+      var uploadInput = root.querySelector("#cluezy-fp-upload-input");
+      if (uploadBtn && uploadInput) {
+        uploadBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          uploadInput.value = "";
+          uploadInput.click();
+        });
+        uploadInput.addEventListener("change", function () {
+          if (uploadInput.files && uploadInput.files[0]) {
+            handleUploadedScreenshotFile(uploadInput.files[0]);
+          }
+        });
+      }
+
+      var analyzeBtn = root.querySelector("#cluezy-fp-analyze-btn");
+      if (analyzeBtn) {
+        analyzeBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          analyzeApprovedScreenshot();
+        });
+      }
+
+      var discardBtn = root.querySelector("#cluezy-fp-discard-btn");
+      if (discardBtn) {
+        discardBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          discardPendingScreenshot();
+        });
+      }
+
+      var liveToggleBtn = root.querySelector("#cluezy-fp-live-toggle-btn");
+      if (liveToggleBtn) {
+        liveToggleBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          var liveSnap = CluezyLiveAssist.getStateSnapshot();
+          if (liveSnap.isActive || liveSnap.isConnecting) {
+            CluezyLiveAssist.stop({ reason: "Live screen sharing stopped. Ordinary Voice Mode is active." });
+          } else {
+            var inv = appState.currentInvestigation;
+            CluezyLiveAssist.start({
+              gestureWindow: getActiveFloatingWindow(),
+              investigationId: inv && inv.reference_id ? inv.reference_id : null,
+              currentQuestion: getCurrentQuestionTextForContext(),
+            });
+          }
+        });
+      }
+
+      var cmdCopyBtn = root.querySelector("#cluezy-fp-cmd-copy");
+      if (cmdCopyBtn) {
+        cmdCopyBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          var codeEl = root.querySelector("#cluezy-fp-cmd-code");
+          var cmdText = codeEl ? codeEl.textContent : "";
+          if (cmdText && navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(cmdText).then(function () {
+              cmdCopyBtn.textContent = "Copied ✓";
+              setTimeout(function () {
+                cmdCopyBtn.textContent = "Copy";
+              }, 1500);
+            }).catch(function () {});
+          }
+        });
+      }
+
+      return root;
+    }
+
+    function ensureInPageDockStyle() {
+      if (document.getElementById("cluezy-fp-inline-styles")) return;
+      var styleEl = document.createElement("style");
+      styleEl.id = "cluezy-fp-inline-styles";
+      styleEl.textContent = getFloatingPanelStylesCSS();
+      document.head.appendChild(styleEl);
+    }
+
+    function mountInPageFloatingDock() {
+      ensureInPageDockStyle();
+      var dock = document.getElementById("cluezy-vm-floating-dock");
+      if (!dock) {
+        dock = document.createElement("div");
+        dock.id = "cluezy-vm-floating-dock";
+        dock.setAttribute("role", "dialog");
+        dock.setAttribute("aria-label", "Cluezy Floating Voice Mode");
+        document.body.appendChild(dock);
+      }
+      dock.innerHTML = "";
+      dock.appendChild(createFloatingPanelElement(document));
+      dock.classList.add("open");
+      floatingHost = "dock";
+      viewMode = "floating";
+      var overlay = document.getElementById("cluezy-voice-mode-overlay");
+      if (overlay) overlay.classList.remove("open");
+      updateFloatingPanelDOM();
+    }
+
+    async function floatPanel() {
+      if (!isOpen) return;
+      if (viewMode === "floating") return;
+
+      // Attempt Document Picture-in-Picture first (directly from user click gesture)
+      if (isDocumentPiPSupported()) {
+        try {
+          var win = await window.documentPictureInPicture.requestWindow({
+            width: 396,
+            height: 600,
+          });
+          pipWindow = win;
+          floatingHost = "pip";
+          viewMode = "floating";
+
+          // Inject crisp self-contained styles into PiP window
+          var style = win.document.createElement("style");
+          style.textContent = getFloatingPanelStylesCSS();
+          win.document.head.appendChild(style);
+          win.document.title = "CLUEZY Voice Mode";
+
+          win.document.body.innerHTML = "";
+          win.document.body.appendChild(createFloatingPanelElement(win.document));
+
+          // Hide full overlay while keeping active session, mic, and TTS alive
+          var overlay = document.getElementById("cluezy-voice-mode-overlay");
+          if (overlay) overlay.classList.remove("open");
+
+          // Closing the PiP window releases mic, stops speech, and stops screen sharing
+          win.addEventListener("pagehide", function () {
+            if (isExpandingFromPip) {
+              isExpandingFromPip = false;
+              return;
+            }
+            pipWindow = null;
+            if (isOpen && viewMode === "floating") {
+              closeOverlay();
+            }
+          });
+
+          updateFloatingPanelDOM();
+          return;
+        } catch (_pipErr) {
+          // Graceful fallback to compact in-page panel if Document PiP fails or is blocked
+          pipWindow = null;
+        }
+      }
+
+      mountInPageFloatingDock();
+    }
+
+    function teardownFloatingHostOnly() {
+      if (floatingHost === "pip" && pipWindow) {
+        try {
+          if (!pipWindow.closed) {
+            pipWindow.close();
+          }
+        } catch (_e) {}
+        pipWindow = null;
+      }
+      var dock = document.getElementById("cluezy-vm-floating-dock");
+      if (dock) {
+        dock.classList.remove("open");
+        dock.innerHTML = "";
+      }
+      floatingHost = "none";
+    }
+
+    function expandFromFloating() {
+      if (!isOpen) return;
+      if (floatingHost === "pip" && pipWindow) {
+        isExpandingFromPip = true;
+      }
+      teardownFloatingHostOnly();
+      viewMode = "full";
+      ensureOverlayMounted();
+      updateOverlayDOM();
+      // Preserve active conversation, speech recognition, and TTS seamlessly!
+      try {
+        window.focus();
+      } catch (_e) {}
+    }
+
+    function updateFloatingPanelDOM() {
+      if (!isOpen || viewMode !== "floating") return;
+      var hostDoc = getActiveFloatingDoc();
+      var root = hostDoc.getElementById("cluezy-vm-floating-panel");
+      if (!root) return;
+
+      var liveSnap = CluezyLiveAssist.getStateSnapshot();
+      var liveOn = liveSnap.isActive || liveSnap.isConnecting;
+
+      root.setAttribute("data-fp-state", liveOn ? (liveSnap.isModelSpeaking ? "speaking" : "listening") : state);
+      root.setAttribute("data-fp-live", liveSnap.screenSharingActive ? "true" : "false");
+
+      var statusPill = hostDoc.getElementById("cluezy-fp-status-pill");
+      if (statusPill) {
+        if (liveSnap.isConnecting) {
+          statusPill.textContent = "Connecting Live…";
+        } else if (liveSnap.isActive) {
+          var livePrefix = liveSnap.providerMode === "groq" ? "Groq Live" : "Gemini Live";
+          statusPill.textContent = liveSnap.isThinkingTurn
+            ? livePrefix + " • Checking screen…"
+            : liveSnap.isModelSpeaking
+            ? livePrefix + " • Speaking…"
+            : livePrefix + " • Listening…";
+        } else if (isAnalyzingScreenshot) {
+          statusPill.textContent = "Analyzing screenshot…";
+        } else {
+          var labels = {
+            idle: "Mic ready",
+            listening: isCancelWindowActive ? "Sending in 1s…" : "Mic listening…",
+            thinking: "Thinking…",
+            speaking: "Speaking…",
+          };
+          statusPill.textContent = vmErrorMessage ? "Mic alert" : (labels[state] || state);
+        }
+      }
+
+      var liveBanner = hostDoc.getElementById("cluezy-fp-live-banner");
+      var liveMeta = hostDoc.getElementById("cluezy-fp-live-meta");
+      if (liveBanner) {
+        if (liveSnap.screenSharingActive) {
+          liveBanner.classList.add("visible");
+          if (liveMeta) {
+            var modeTag = liveSnap.providerMode === "groq" ? "Groq Free • " : "Gemini • ";
+            liveMeta.textContent =
+              modeTag + liveSnap.targetFps + " FPS • " + liveSnap.framesSent + " frames" +
+              (liveSnap.framesSkipped > 0 ? " (" + liveSnap.framesSkipped + " skipped)" : "");
+          }
+        } else {
+          liveBanner.classList.remove("visible");
+        }
+      }
+
+      // Current troubleshooting step / question
+      var latest = getLatestQuickReplies();
+      var pres = latest.presentation;
+      var summaryEl = hostDoc.getElementById("cluezy-fp-summary");
+      var questionEl = hostDoc.getElementById("cluezy-fp-question");
+      var cmdRow = hostDoc.getElementById("cluezy-fp-cmd-row");
+      var cmdCode = hostDoc.getElementById("cluezy-fp-cmd-code");
+      var optsWrap = hostDoc.getElementById("cluezy-fp-options");
+
+      if (summaryEl) {
+        if (pres && pres.summary) {
+          summaryEl.textContent = pres.summary;
+        } else if (appState.currentInvestigation && appState.currentInvestigation.title) {
+          summaryEl.textContent = appState.currentInvestigation.title;
+        } else {
+          summaryEl.textContent = "Hands-free troubleshooting active";
+        }
+      }
+
+      if (questionEl) {
+        questionEl.textContent = getCurrentQuestionTextForContext();
+      }
+
+      if (cmdRow && cmdCode) {
+        var firstCmd = null;
+        if (pres && Array.isArray(pres.checks)) {
+          for (var cIdx = 0; cIdx < pres.checks.length; cIdx++) {
+            if (pres.checks[cIdx] && pres.checks[cIdx].command) {
+              firstCmd = pres.checks[cIdx].command;
+              break;
+            }
+          }
+        }
+        if (firstCmd) {
+          cmdCode.textContent = firstCmd;
+          cmdRow.style.display = "flex";
+        } else {
+          cmdRow.style.display = "none";
+        }
+      }
+
+      if (optsWrap) {
+        optsWrap.innerHTML = "";
+        if (!liveOn && latest.options && latest.options.length > 0) {
+          latest.options.slice(0, 4).forEach(function (opt) {
+            var b = hostDoc.createElement("button");
+            b.type = "button";
+            b.className = "cluezy-fp-opt";
+            b.textContent = opt;
+            b.addEventListener("click", function (e) {
+              e.stopPropagation();
+              submitVoiceTurn(opt);
+            });
+            optsWrap.appendChild(b);
+          });
+        }
+      }
+
+      // Notice banner
+      var noticeEl = hostDoc.getElementById("cluezy-fp-notice");
+      if (noticeEl) {
+        var noticeText = vmErrorMessage || (floatingNotice && floatingNotice.text) || "";
+        var noticeType = vmErrorMessage ? "error" : (floatingNotice && floatingNotice.type) || "info";
+        if (noticeText) {
+          noticeEl.textContent = noticeText;
+          noticeEl.className = "cluezy-fp-notice visible " + noticeType;
+        } else {
+          noticeEl.className = "cluezy-fp-notice";
+          noticeEl.textContent = "";
+        }
+      }
+
+      // Screenshot preview card (ONLY shown in on-demand screenshot mode; NEVER during Live Screen Assist)
+      var previewBox = hostDoc.getElementById("cluezy-fp-preview");
+      var previewImg = hostDoc.getElementById("cluezy-fp-preview-img");
+      var previewSize = hostDoc.getElementById("cluezy-fp-preview-size");
+      var analyzeBtn = hostDoc.getElementById("cluezy-fp-analyze-btn");
+      var discardBtn = hostDoc.getElementById("cluezy-fp-discard-btn");
+      if (previewBox) {
+        if (!liveOn && pendingScreenshot) {
+          previewBox.classList.add("visible");
+          if (previewImg && previewImg.getAttribute("src") !== pendingScreenshot.dataUrl) {
+            previewImg.src = pendingScreenshot.dataUrl;
+          }
+          if (previewSize) {
+            previewSize.textContent =
+              pendingScreenshot.width + "×" + pendingScreenshot.height + " • " +
+              Math.max(1, Math.round((pendingScreenshot.byteEstimate || 0) / 1024)) + " KB";
+          }
+          if (analyzeBtn) {
+            analyzeBtn.disabled = isAnalyzingScreenshot;
+            analyzeBtn.textContent = isAnalyzingScreenshot ? "Analyzing…" : "Analyze";
+          }
+          if (discardBtn) {
+            discardBtn.disabled = isAnalyzingScreenshot;
+          }
+        } else {
+          previewBox.classList.remove("visible");
+        }
+      }
+
+      // Live transcript / spoken feedback
+      var transcriptEl = hostDoc.getElementById("cluezy-fp-transcript");
+      if (transcriptEl) {
+        if (liveSnap.isActive) {
+          if (liveSnap.lastAssistantTranscript) {
+            transcriptEl.textContent = "Live Assist: " + liveSnap.lastAssistantTranscript;
+          } else if (liveSnap.lastUserTranscript) {
+            transcriptEl.textContent = "You said: “" + liveSnap.lastUserTranscript + "”";
+          } else {
+            transcriptEl.textContent = "Live Screen Assist active — talk naturally while moving between apps (e.g. “What changed?” or “Did that fix it?”).";
+          }
+        } else if (liveSnap.isConnecting) {
+          transcriptEl.textContent = "Connecting single Gemini Live session for screen + microphone…";
+        } else {
+          var combined = (accumulatedFinal + (liveInterim ? " " + liveInterim : "")).trim();
+          if (combined) {
+            transcriptEl.textContent = "You said: “" + combined + "”";
+          } else if (state === "speaking") {
+            transcriptEl.textContent = "Speaking guidance… click Interrupt speech to respond now.";
+          } else if (state === "thinking") {
+            transcriptEl.textContent = isAnalyzingScreenshot ? "Inspecting screenshot pixels and troubleshooting context…" : "Analyzing your answer…";
+          } else {
+            transcriptEl.textContent = "Listening… speak naturally or share a screenshot.";
+          }
+        }
+      }
+
+      // Buttons state
+      var shareShotBtn = hostDoc.getElementById("cluezy-fp-share-shot-btn");
+      if (shareShotBtn) {
+        shareShotBtn.disabled = liveOn || isAnalyzingScreenshot;
+        shareShotBtn.textContent = CluezyLiveAssist.isScreenCaptureSupported(getActiveFloatingWindow())
+          ? "Share screenshot"
+          : "Upload screenshot";
+      }
+
+      var liveToggleBtn = hostDoc.getElementById("cluezy-fp-live-toggle-btn");
+      if (liveToggleBtn) {
+        if (liveSnap.isActive || liveSnap.isConnecting) {
+          liveToggleBtn.textContent = "Stop sharing";
+          liveToggleBtn.className = "cluezy-fp-btn cluezy-fp-btn-live-on";
+        } else {
+          liveToggleBtn.textContent = "Start live screen sharing";
+          liveToggleBtn.className = "cluezy-fp-btn cluezy-fp-btn-primary";
+        }
+      }
+
+      var hostLabel = hostDoc.getElementById("cluezy-fp-host-label");
+      if (hostLabel) {
+        hostLabel.textContent =
+          floatingHost === "pip"
+            ? "Always-on-top Picture-in-Picture"
+            : "Compact in-page floating panel";
       }
     }
 
     function openOverlay() {
       if (!isSupported()) return;
-      // Stop any chat-level recording or speech first
       CluezyVoice.stopRecording();
       CluezyVoice.stopSpeaking();
 
       isOpen = true;
+      viewMode = "full";
+      suspendedForLive = false;
       retryCount = 0;
       vmErrorMessage = null;
+      floatingNotice = null;
+      pendingScreenshot = null;
+      isAnalyzingScreenshot = false;
       accumulatedFinal = "";
       liveInterim = "";
       ensureOverlayMounted();
 
-      // Request/unlock microphone permission inside the synchronous user click gesture on HTTPS
       if (
         !micPermissionVerified &&
         typeof navigator !== "undefined" &&
@@ -1218,10 +2917,10 @@
                 t.stop();
               });
             } catch (_e) {}
-            if (isOpen) speakCurrentContextPrompt();
+            if (isOpen && !suspendedForLive) speakCurrentContextPrompt();
           })
           .catch(function (_err) {
-            if (isOpen) speakCurrentContextPrompt();
+            if (isOpen && !suspendedForLive) speakCurrentContextPrompt();
           });
         return;
       }
@@ -1231,9 +2930,16 @@
 
     function closeOverlay() {
       isOpen = false;
+      suspendedForLive = false;
+      pendingScreenshot = null;
+      isAnalyzingScreenshot = false;
+      // Release any live screen sharing stream, mic stream, and WebSocket
+      CluezyLiveAssist.stop({ resumeOrdinaryVoice: false });
       clearTimers();
       stopRecognitionInstance();
       CluezyVoice.stopSpeaking();
+      teardownFloatingHostOnly();
+      viewMode = "full";
       state = "idle";
       var overlay = document.getElementById("cluezy-voice-mode-overlay");
       if (overlay) {
@@ -1243,12 +2949,14 @@
 
     function handleOverlayOrbOrTap() {
       if (!isOpen) return;
+      if (CluezyLiveAssist.getStateSnapshot().isActive) {
+        CluezyLiveAssist.interruptPlayback();
+        return;
+      }
       if (state === "speaking") {
-        // Interrupt speech immediately and return to listening
         CluezyVoice.stopSpeaking();
         startListeningState();
       } else if (state === "listening" && isCancelWindowActive) {
-        // Cancel auto-send and restart listening
         clearTimers();
         startListeningState();
       } else if (state === "listening") {
@@ -1270,6 +2978,10 @@
         overlay.setAttribute("aria-modal", "true");
         overlay.setAttribute("aria-label", "Cluezy Hands-Free Voice Mode");
 
+        var floatIcon = (window.lucide && window.lucide.svg)
+          ? window.lucide.svg("picture-in-picture-2", { size: 15 })
+          : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4"/><rect width="10" height="7" x="12" y="13" rx="2"/></svg>';
+
         overlay.innerHTML =
           '<div class="cluezy-vm-topbar">' +
             '<div class="cluezy-vm-brand">' +
@@ -1282,6 +2994,7 @@
                 '<option value="hi-IN">हिंदी (HI)</option>' +
               '</select>' +
               '<select class="cluezy-vm-voice-select" aria-label="Preferred speech voice" title="Select TTS Voice"></select>' +
+              '<button type="button" class="cluezy-vm-float-btn" id="cluezy-vm-float-btn" aria-label="Open Floating Voice Mode" title="Open compact floating Voice Mode">' + floatIcon + '<span>Float</span></button>' +
               '<button type="button" class="cluezy-vm-close-btn" aria-label="Exit Voice Mode">Exit ✕</button>' +
             '</div>' +
           '</div>' +
@@ -1311,10 +3024,18 @@
           '</div>' +
           '<div class="cluezy-vm-footer">' +
             '<button type="button" class="cluezy-vm-action-btn" id="cluezy-vm-edit-btn">Cancel / Edit in Chat</button>' +
-            '<span class="cluezy-vm-hint" id="cluezy-vm-hint">Say "read the steps", "repeat", or tap orb to interrupt</span>' +
+            '<span class="cluezy-vm-hint" id="cluezy-vm-hint">Say "read the steps", "repeat", or tap Float for compact always-on-top mode</span>' +
           '</div>';
 
         document.body.appendChild(overlay);
+
+        var floatBtn = overlay.querySelector("#cluezy-vm-float-btn");
+        if (floatBtn) {
+          floatBtn.addEventListener("click", function (e) {
+            e.stopPropagation();
+            floatPanel();
+          });
+        }
 
         var closeBtn = overlay.querySelector(".cluezy-vm-close-btn");
         closeBtn.addEventListener("click", function (e) {
@@ -1331,7 +3052,7 @@
             s.value = langSel.value;
           });
           populateVoiceSelectDropdowns();
-          if (state === "listening") {
+          if (state === "listening" && !suspendedForLive) {
             startListeningState();
           }
         });
@@ -1381,7 +3102,9 @@
       if (langSelectEl) langSelectEl.value = appState.voiceLang || "en-IN";
       populateVoiceSelectDropdowns();
 
-      overlay.classList.add("open");
+      if (viewMode === "full") {
+        overlay.classList.add("open");
+      }
       updateOverlayDOM();
     }
 
@@ -1389,7 +3112,8 @@
       var overlay = document.getElementById("cluezy-voice-mode-overlay");
       if (!overlay || !isOpen) return;
 
-      overlay.setAttribute("data-vm-state", state);
+      var liveSnap = CluezyLiveAssist.getStateSnapshot();
+      overlay.setAttribute("data-vm-state", liveSnap.isActive ? (liveSnap.isModelSpeaking ? "speaking" : "listening") : state);
 
       var badge = document.getElementById("cluezy-vm-state-badge");
       var summaryEl = document.getElementById("cluezy-vm-turn-summary");
@@ -1408,10 +3132,13 @@
         speaking: "Speaking… (Tap Orb to Interrupt)",
       };
       if (badge) {
-        badge.textContent = vmErrorMessage ? "Alert" : (stateLabels[state] || state.toUpperCase());
+        if (liveSnap.screenSharingActive) {
+          badge.textContent = "Screen sharing active • " + (liveSnap.isModelSpeaking ? "Speaking…" : "Listening…");
+        } else {
+          badge.textContent = vmErrorMessage ? "Alert" : (stateLabels[state] || state.toUpperCase());
+        }
       }
 
-      // Render Turn Card: summary line, numbered tickable checklist (with command copy button), large question text, option chips
       var latest = getLatestQuickReplies();
       var pres = latest.presentation;
 
@@ -1420,7 +3147,6 @@
           summaryEl.textContent = pres.summary;
           summaryEl.style.display = "block";
         } else if (latest.message && latest.message.content) {
-          // Backward compatibility for messages without presentation: no truncation!
           var firstPara = String(latest.message.content).split("\n\n")[0] || "";
           summaryEl.textContent = firstPara;
           summaryEl.style.display = "block";
@@ -1507,22 +3233,18 @@
       }
 
       if (questionEl) {
-        if (pres && pres.question && pres.question.text) {
-          questionEl.textContent = pres.question.text;
-        } else if (latest.message && latest.message.content) {
-          var paras = String(latest.message.content).split("\n\n");
-          questionEl.textContent = paras[paras.length - 1] || latest.message.content;
-        } else {
-          questionEl.textContent = "Describe your technical issue to begin troubleshooting.";
-        }
+        questionEl.textContent = getCurrentQuestionTextForContext();
       }
 
-      // Small "You said" line with edit icon
       var combined = (accumulatedFinal + (liveInterim ? " " + liveInterim : "")).trim();
       if (transcriptBox) {
         if (vmErrorMessage) {
           transcriptBox.textContent = vmErrorMessage;
           transcriptBox.classList.add("error");
+          if (inlineEditBtn) inlineEditBtn.style.display = "none";
+        } else if (liveSnap.isActive) {
+          transcriptBox.classList.remove("error");
+          transcriptBox.textContent = liveSnap.lastAssistantTranscript || liveSnap.lastUserTranscript || "Live Screen Assist active…";
           if (inlineEditBtn) inlineEditBtn.style.display = "none";
         } else {
           transcriptBox.classList.remove("error");
@@ -1543,10 +3265,9 @@
         }
       }
 
-      // Show quick reply option chips
       if (optionsBox) {
         optionsBox.innerHTML = "";
-        if (latest.options && latest.options.length > 0) {
+        if (!liveSnap.isActive && latest.options && latest.options.length > 0) {
           latest.options.forEach(function (opt) {
             var pill = document.createElement("button");
             pill.type = "button";
@@ -1562,28 +3283,57 @@
       }
 
       if (editBtn) {
-        editBtn.style.display = combined || isCancelWindowActive ? "inline-flex" : "none";
+        editBtn.style.display = !liveSnap.isActive && (combined || isCancelWindowActive) ? "inline-flex" : "none";
       }
 
       if (hintEl) {
-        if (state === "speaking") {
-          hintEl.textContent = "Tap orb to interrupt speech • Say 'read the steps' or 'repeat'";
+        if (liveSnap.screenSharingActive) {
+          hintEl.textContent = "Screen sharing active • Click Float to keep assistant visible over other apps";
+        } else if (state === "speaking") {
+          hintEl.textContent = "Tap orb to interrupt speech • Click Float for compact panel";
         } else if (isCancelWindowActive) {
           hintEl.textContent = "Auto-sending… Tap orb to cancel or click edit icon";
         } else {
-          hintEl.textContent = "Say 'read the steps', 'repeat', or answer the question above";
+          hintEl.textContent = "Say 'read the steps', 'repeat', or click Float to share your screen";
         }
+      }
+
+      if (viewMode === "floating") {
+        updateFloatingPanelDOM();
       }
     }
 
-    return {
+    var api = {
       isSupported: isSupported,
+      isDocumentPiPSupported: isDocumentPiPSupported,
       getState: getState,
       getIsOpen: getIsOpen,
+      isFloating: isFloating,
       openOverlay: openOverlay,
       closeOverlay: closeOverlay,
+      floatPanel: floatPanel,
+      expandFromFloating: expandFromFloating,
+      captureSingleScreenshotFromPicker: captureSingleScreenshotFromPicker,
+      analyzeApprovedScreenshot: analyzeApprovedScreenshot,
+      discardPendingScreenshot: discardPendingScreenshot,
       updateOverlayDOM: updateOverlayDOM,
+      updateFloatingPanelDOM: updateFloatingPanelDOM,
+      getDebugState: function () {
+        return {
+          isOpen: isOpen,
+          state: state,
+          viewMode: viewMode,
+          floatingHost: floatingHost,
+          suspendedForLive: suspendedForLive,
+          hasPendingScreenshot: Boolean(pendingScreenshot),
+          isAnalyzingScreenshot: isAnalyzingScreenshot,
+          liveAssist: CluezyLiveAssist.getStateSnapshot(),
+        };
+      },
     };
+    window.CluezyVoiceMode = api;
+    window.CluezyLiveAssist = CluezyLiveAssist;
+    return api;
   })();
 
   /**
@@ -5441,7 +7191,7 @@
   }
   function updateSendButtonVisual(ta, btn) {
     if (!btn) return;
-    var hasText = ta && ta.value && ta.value.trim().length > 0;
+    var hasText = (ta && ta.value && ta.value.trim().length > 0) || Boolean(appState.pendingScreenshotAttachment);
     if (appState.isSubmitting) {
       btn.style.opacity = "0.5";
       btn.style.cursor = "wait";
@@ -5530,17 +7280,38 @@
             fileInp.addEventListener("change", function () {
               if (fileInp.files && fileInp.files[0]) {
                 var file = fileInp.files[0];
-                var ta = composer.querySelector("textarea.cluezy-chat-textarea");
-                if (ta) {
-                  var note = "[Attached: " + file.name + " (" + Math.round(file.size / 1024) + " KB)]\n";
-                  ta.value = note + (ta.value || "");
-                  autoResizeChatTextarea(ta);
-                  updateSendButtonVisual(ta, sendBtn);
-                  ta.focus();
+                if (file.type && file.type.indexOf("image/") === 0) {
+                  var reader = new FileReader();
+                  reader.onload = function () {
+                    appState.pendingScreenshotAttachment = {
+                      dataUrl: reader.result,
+                      mimeType: file.type || "image/png",
+                      filename: file.name || "screenshot.png",
+                      sizeBytes: file.size || 0,
+                    };
+                    renderPendingImageChip(composer, sendBtn);
+                    var taImg = composer.querySelector("textarea.cluezy-chat-textarea");
+                    if (taImg) {
+                      updateSendButtonVisual(taImg, sendBtn);
+                      taImg.focus();
+                    }
+                  };
+                  reader.readAsDataURL(file);
+                } else {
+                  var ta = composer.querySelector("textarea.cluezy-chat-textarea");
+                  if (ta) {
+                    var note = "[Attached: " + file.name + " (" + Math.round(file.size / 1024) + " KB)]\n";
+                    ta.value = note + (ta.value || "");
+                    autoResizeChatTextarea(ta);
+                    updateSendButtonVisual(ta, sendBtn);
+                    ta.focus();
+                  }
                 }
+                fileInp.value = "";
               }
             });
           }
+          renderPendingImageChip(composer, sendBtn);
           paperclip.addEventListener("click", function (e) {
             e.preventDefault();
             fileInp.click();
@@ -6187,6 +7958,38 @@
   /**
    * Handle submitting a message from the reply composer textarea.
    */
+  function renderPendingImageChip(composer, sendBtn) {
+    if (!composer || !composer.parentNode) return;
+    var existing = composer.parentNode.querySelector(".cluezy-pending-img-chip");
+    if (!appState.pendingScreenshotAttachment) {
+      if (existing) existing.parentNode.removeChild(existing);
+      return;
+    }
+    var att = appState.pendingScreenshotAttachment;
+    if (!existing) {
+      existing = document.createElement("div");
+      existing.className = "cluezy-pending-img-chip";
+      composer.parentNode.insertBefore(existing, composer);
+    }
+    var kb = Math.max(1, Math.round((att.sizeBytes || 0) / 1024));
+    existing.innerHTML =
+      '<img src="' + escapeHtml(att.dataUrl) + '" alt="Attached screenshot preview" />' +
+      '<div class="cluezy-pending-img-meta">' +
+        '<div class="cluezy-pending-img-name">' + escapeHtml(att.filename) + "</div>" +
+        '<div class="cluezy-pending-img-sub">Screenshot ready to analyze (' + kb + " KB) — click Send</div>" +
+      "</div>" +
+      '<button type="button" class="cluezy-pending-img-remove" aria-label="Discard screenshot">Discard</button>';
+    var rm = existing.querySelector(".cluezy-pending-img-remove");
+    if (rm) {
+      rm.addEventListener("click", function () {
+        appState.pendingScreenshotAttachment = null;
+        renderPendingImageChip(composer, sendBtn);
+        var ta = composer.querySelector("textarea.cluezy-chat-textarea");
+        if (ta) updateSendButtonVisual(ta, sendBtn);
+      });
+    }
+  }
+
   async function handleComposerSubmit(textarea) {
     if (appState.isSubmitting) return;
     // Cancel any active speech or recording immediately when user sends a message
@@ -6194,7 +7997,8 @@
     CluezyVoice.stopRecording();
 
     var rawText = (textarea.value || "").trim();
-    if (!rawText) return;
+    var pendingImg = appState.pendingScreenshotAttachment;
+    if (!rawText && !pendingImg) return;
 
     var inv = appState.currentInvestigation;
     var isNew =
@@ -6202,6 +8006,65 @@
       !Array.isArray(inv.messages) ||
       inv.messages.length === 0 ||
       inv.status === "resolved";
+
+    if (pendingImg) {
+      var savedDraftImg = rawText;
+      var savedAttachment = pendingImg;
+      appState.pendingScreenshotAttachment = null;
+      textarea.value = "";
+      autoResizeChatTextarea(textarea);
+      appState.isSubmitting = true;
+      appState.errorBannerMessage = null;
+      renderInvestigationView();
+
+      try {
+        var lastBotMsg = null;
+        if (!isNew && inv && Array.isArray(inv.messages)) {
+          for (var j = inv.messages.length - 1; j >= 0; j--) {
+            if (inv.messages[j].sender === "assistant") {
+              lastBotMsg = inv.messages[j];
+              break;
+            }
+          }
+        }
+        var currentQ =
+          lastBotMsg && lastBotMsg.presentation && lastBotMsg.presentation.question
+            ? lastBotMsg.presentation.question.text
+            : lastBotMsg
+            ? lastBotMsg.content
+            : undefined;
+        var qIdImg = lastBotMsg && lastBotMsg.extra_data ? lastBotMsg.extra_data.question_id : undefined;
+
+        var analysisRes = await API.analyzeScreenshot(isNew ? null : inv.reference_id, {
+          image_base64: savedAttachment.dataUrl,
+          mime_type: savedAttachment.mimeType,
+          user_prompt: savedDraftImg || undefined,
+          current_question: currentQ,
+          question_id: qIdImg,
+          filename: savedAttachment.filename,
+        });
+        if (analysisRes && analysisRes.investigation) {
+          appState.currentInvestigation = analysisRes.investigation;
+        }
+        appState.isSubmitting = false;
+        renderInvestigationView();
+        var updatedInv = appState.currentInvestigation;
+        if (updatedInv && Array.isArray(updatedInv.messages) && updatedInv.messages.length > 0) {
+          var newest = updatedInv.messages[updatedInv.messages.length - 1];
+          if (newest.sender === "assistant") {
+            speakAssistantMessageIfEnabled(newest);
+          }
+        }
+      } catch (imgErr) {
+        appState.isSubmitting = false;
+        appState.pendingScreenshotAttachment = savedAttachment;
+        textarea.value = savedDraftImg;
+        autoResizeChatTextarea(textarea);
+        appState.errorBannerMessage = "Screenshot analysis failed: " + (imgErr.message || "Please try again.");
+        renderInvestigationView();
+      }
+      return;
+    }
 
     if (isNew) {
       await startNewInvestigation(rawText, textarea);
@@ -7553,7 +9416,7 @@
       CluezyVoice.stopSpeaking();
     });
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden && CluezyVoiceMode.getIsOpen()) {
+      if (document.hidden && CluezyVoiceMode.getIsOpen() && !CluezyVoiceMode.isFloating()) {
         CluezyVoiceMode.closeOverlay();
       }
     });

@@ -68,8 +68,35 @@ class Settings(BaseSettings):
     # Primary model required: openai/gpt-oss-120b
     GROQ_API_KEY: str = Field(default="", description="Groq API key")
     GROQ_MODEL: str = Field(default="openai/gpt-oss-120b", description="Default primary Groq model")
+    GROQ_VISION_MODEL: str = Field(
+        default="qwen/qwen3.8-27b",
+        description="Vision-capable Groq model for on-demand screenshot analysis",
+    )
     GROQ_TIMEOUT_SECONDS: float = Field(default=30.0, description="Groq API client timeout in seconds")
     GROQ_MAX_RETRIES: int = Field(default=2, description="Max retries for transient Groq errors")
+
+    # Gemini API Configuration (Server-side only: Live Screen Assist ephemeral tokens & optional vision)
+    GEMINI_API_KEY: str = Field(default="", description="Server-side Gemini API key (never sent to browser)")
+    GEMINI_VISION_MODEL: str = Field(
+        default="gemini-2.5-flash",
+        description="Optional Gemini model for screenshot analysis if configured",
+    )
+    GEMINI_LIVE_MODEL: str = Field(
+        default="models/gemini-2.5-flash-native-audio-preview-12-2025",
+        description="Gemini Live API native-audio multimodal model for Live Screen Assist",
+    )
+    GEMINI_LIVE_FRAME_RATE_HZ: float = Field(
+        default=1.0,
+        description="Target screen sampling frame rate (FPS) for Gemini Live Screen Assist",
+    )
+    GEMINI_LIVE_TOKEN_TTL_SECONDS: int = Field(
+        default=1800,
+        description="Ephemeral token lifetime in seconds (default 30 minutes)",
+    )
+    GEMINI_LIVE_NEW_SESSION_TTL_SECONDS: int = Field(
+        default=60,
+        description="Window in seconds for the browser to establish the new Live session",
+    )
 
     # Anonymous Session Configuration
     ANONYMOUS_SESSION_TTL_HOURS: int = Field(default=720, description="Session lifespan in hours (default 30 days)")
