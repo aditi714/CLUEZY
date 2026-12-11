@@ -1103,7 +1103,9 @@
       options = options || {};
       var id = (options.investigation_id || this.getCurrentInvestigationId() || "").trim().replace(/^#/, "");
       var body = {
-        spoken_text: options.spoken_text,
+        spoken_text: options.spoken_text || undefined,
+        audio_base64: options.audio_base64 || undefined,
+        audio_mime_type: options.audio_mime_type || undefined,
         current_frame_base64: options.current_frame_base64,
         previous_frame_base64: options.previous_frame_base64 || undefined,
         mime_type: options.mime_type || "image/jpeg",
@@ -1115,7 +1117,7 @@
       var res = await this.request("/live/groq-turn", {
         method: "POST",
         body: body,
-        timeoutMs: 40000,
+        timeoutMs: 45000,
       });
       this._recordLocalTokenUsage(400);
       return res;

@@ -112,6 +112,7 @@ class ScreenshotAnalysisResult(BaseModel):
 
 class LiveGroqTurnResult(BaseModel):
     spoken_reply: str
+    transcribed_text: Optional[str] = None
     provider: str = "groq"
     model_used: str
     frames_analyzed: int
@@ -457,6 +458,77 @@ class ScreenshotVisionAnalyzer:
             "Screenshot analysis is currently unavailable. No configured vision provider succeeded"
             + (f" ({', '.join(errors)})." if errors else ".")
         )
+
+    async def transcribe_audio_base64(
+        self,
+        audio_base64: str,
+        audio_mime_type: Optional[str] = "audio/webm",
+        voice_lang: str = "en-IN",
+    ) -> str:
+        """Transcribe a short base64 audio clip using server-side Groq whisper-large-v3-turbo."""
+        if not audio_base64 or not audio_base64.strip():
+            raise ValueError("Audio payload is empty.")
+
+        raw_str = audio_base64.strip()
+        detected_mime = (audio_mime_type or "audio/webm").strip().lower()
+        if raw_str.startswith("data:"):
+            m = re.match(r"^data:([^;]+)(?:;[^,]+)*;base64,(.+)$", raw_str, re.DOTALL)
+            if not m:
+                raise ValueError("Invalid audio data URL format.")
+            detected_mime = m.group(1).strip().lower()
+            b64_data = m.group(2).strip()
+        else:
+            b64_data = raw_str
+
+        try:
+            audio_bytes = base64.b64decode(b64_data, validate=True)
+        except Exception as exc:
+            raise ValueError("Invalid base64 audio data.") from exc
+
+        if len(audio_bytes) < 512:
+            return ""
+        if len(audio_bytes) > 4_000_000:
+            raise ValueError("Audio clip exceeds 4 MB limit.")
+
+        client = groq_client.get_async_client()
+        if not client:
+            raise RuntimeError("Groq transcription client is not configured.")
+
+        ext = "webm"
+        if "wav" in detected_mime:
+            ext = "wav"
+        elif "mp4" in detected_mime or "m4a" in detected_mime:
+            ext = "m4a"
+        elif "ogg" in detected_mime:
+            ext = "ogg"
+        elif "mpeg" in detected_mime or "mp3" in detected_mime:
+            ext = "mp3"
+
+        lang_code = "hi" if (voice_lang or "").lower().startswith("hi") else "en"
+        transcription = await client.audio.transcriptions.create(
+            file=(f"live_clip.{ext}", audio_bytes, detected_mime),
+            model="whisper-large-v3-turbo",
+            language=lang_code,
+            temperature=0.0,
+        )
+        text = (getattr(transcription, "text", None) or str(transcription) or "").strip()
+
+        # Filter common Whisper phantom silence artifacts on near-silent clips
+        low = re.sub(r"[.!?,\"'\s]+", " ", text.lower()).strip()
+        silence_hallucinations = {
+            "",
+            "thank you",
+            "thanks",
+            "thanks for watching",
+            "thank you for watching",
+            "bye",
+            "you",
+            "subtitle",
+            "subtitles",
+        }
+        if low in silence_hallucinations and len(audio_bytes) < 28_000:
+            return ""
+        return text
 
     async def analyze_live_screen_turn(
         self,

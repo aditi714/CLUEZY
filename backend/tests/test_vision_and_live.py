@@ -213,3 +213,25 @@ async def test_groq_live_turn_requires_auth_and_diffs_two_frames(client):
     assert body["frames_analyzed"] == 2
     assert "8.8.8.8" in body["spoken_reply"]
     mock_turn.assert_awaited_once()
+
+    # Also verify audio_base64 transcription path (Groq Whisper -> Groq Vision)
+    fake_audio_b64 = base64.b64encode(b"\x1a\x45\xdf\xa3" + b"\x00" * 1024).decode("ascii")
+    with patch("app.api.v1.endpoints.live.vision_analyzer.transcribe_audio_base64", new=AsyncMock(return_value="Did that fix it?")) as mock_tx, \
+         patch("app.api.v1.endpoints.live.vision_analyzer.analyze_live_screen_turn", new=AsyncMock(return_value=mock_res)) as mock_turn2:
+        resp_audio = await client.post(
+            "/api/v1/live/groq-turn",
+            headers=headers,
+            json={
+                "audio_base64": f"data:audio/webm;base64,{fake_audio_b64}",
+                "audio_mime_type": "audio/webm",
+                "previous_frame_base64": f"data:image/png;base64,{b64_prev}",
+                "current_frame_base64": f"data:image/png;base64,{b64_curr}",
+                "mime_type": "image/png",
+            },
+        )
+    assert resp_audio.status_code == 200
+    body_audio = resp_audio.json()["data"]
+    assert body_audio["transcribed_text"] == "Did that fix it?"
+    assert "8.8.8.8" in body_audio["spoken_reply"]
+    mock_tx.assert_awaited_once()
+    mock_turn2.assert_awaited_once()

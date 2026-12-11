@@ -28,7 +28,9 @@ router = APIRouter()
 
 
 class LiveGroqTurnRequest(BaseModel):
-    spoken_text: str = Field(..., min_length=1, max_length=2000)
+    spoken_text: Optional[str] = Field(default=None, max_length=2000)
+    audio_base64: Optional[str] = Field(default=None)
+    audio_mime_type: Optional[str] = Field(default="audio/webm", max_length=80)
     current_frame_base64: str = Field(..., min_length=32)
     previous_frame_base64: Optional[str] = Field(default=None)
     mime_type: Optional[str] = Field(default="image/jpeg", max_length=50)
@@ -148,9 +150,38 @@ async def groq_live_screen_turn(
 
     investigation_context = await _load_investigation_live_context(db, identity, payload.investigation_id)
 
+    spoken_text = (payload.spoken_text or "").strip()
+    transcribed_text: Optional[str] = None
+
     try:
+        if not spoken_text and payload.audio_base64:
+            transcribed_text = await vision_analyzer.transcribe_audio_base64(
+                audio_base64=payload.audio_base64,
+                audio_mime_type=payload.audio_mime_type or "audio/webm",
+                voice_lang=payload.voice_lang or "en-IN",
+            )
+            spoken_text = transcribed_text.strip()
+            if not spoken_text:
+                if identity.session_id:
+                    await db.rollback()
+                return APIResponse(
+                    success=True,
+                    data=LiveGroqTurnResult(
+                        spoken_reply="",
+                        transcribed_text="",
+                        provider="groq",
+                        model_used="whisper-large-v3-turbo",
+                        frames_analyzed=0,
+                        image_bytes_received=0,
+                    ),
+                    message="No clear speech detected in audio clip.",
+                )
+
+        if not spoken_text:
+            raise ValueError("Either spoken_text or audio_base64 must be provided.")
+
         result = await vision_analyzer.analyze_live_screen_turn(
-            spoken_text=payload.spoken_text,
+            spoken_text=spoken_text,
             current_frame_base64=payload.current_frame_base64,
             previous_frame_base64=payload.previous_frame_base64,
             mime_type=payload.mime_type or "image/jpeg",
@@ -159,6 +190,7 @@ async def groq_live_screen_turn(
             voice_lang=payload.voice_lang or "en-IN",
             history=payload.history,
         )
+        result.transcribed_text = transcribed_text or spoken_text
     except ValueError as exc:
         await db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc

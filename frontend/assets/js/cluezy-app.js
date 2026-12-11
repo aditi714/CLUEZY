@@ -680,7 +680,7 @@
     var onResumeOrdinaryVoiceCb = null;
     var intentionalStop = false;
 
-    // Groq Live Vision Fallback state (keeps rolling live frames + dedicated single-pipeline mic)
+    // Groq Live Vision Primary state (rolling live frames + universal getUserMedia VAD/Whisper mic)
     var groqRecognition = null;
     var groqSilenceTimer = null;
     var groqRestartTimer = null;
@@ -690,6 +690,16 @@
     var groqReferenceFrame = null; // earlier frame for "What changed?" / "Did that fix it?"
     var groqHistory = [];
     var activeSessionOptions = {};
+    var groqVadTimer = null;
+    var groqAnalyser = null;
+    var groqAnalyserData = null;
+    var groqMediaRecorder = null;
+    var groqRecordedChunks = [];
+    var groqIsSpeechActive = false;
+    var groqSpeechStartTs = 0;
+    var groqLastLoudTs = 0;
+    var groqMicLevel = 0;
+    var groqMicCaptureMode = "none"; // "vad-whisper" | "webspeech" | "none"
 
     function configureHooks(hooks) {
       hooks = hooks || {};
@@ -713,6 +723,9 @@
         isActive: status === "active",
         isConnecting: status === "connecting",
         isThinkingTurn: isThinkingTurn,
+        isHearingSpeech: groqIsSpeechActive,
+        micLevel: groqMicLevel,
+        micCaptureMode: groqMicCaptureMode,
         screenSharingActive: Boolean(screenStream && screenStream.getVideoTracks().some(function (t) { return t.readyState === "live"; })),
         isModelSpeaking: isModelSpeaking,
         framesSent: framesSent,
@@ -811,6 +824,26 @@
         clearTimeout(groqRestartTimer);
         groqRestartTimer = null;
       }
+      if (groqVadTimer) {
+        clearInterval(groqVadTimer);
+        groqVadTimer = null;
+      }
+      if (groqMediaRecorder) {
+        try {
+          groqMediaRecorder.ondataavailable = null;
+          groqMediaRecorder.onstop = null;
+          if (groqMediaRecorder.state !== "inactive") {
+            groqMediaRecorder.stop();
+          }
+        } catch (_e) {}
+        groqMediaRecorder = null;
+      }
+      groqRecordedChunks = [];
+      groqIsSpeechActive = false;
+      groqMicLevel = 0;
+      groqAnalyser = null;
+      groqAnalyserData = null;
+
       if (groqRecognition) {
         try {
           groqRecognition.onend = null;
@@ -953,11 +986,292 @@
       }
     }
 
-    function startGroqLiveListening() {
+    function blobToDataUrl(blob) {
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onloadend = function () {
+          resolve(reader.result);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    function pickSupportedRecorderMime() {
+      if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+        return "";
+      }
+      var candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+      for (var i = 0; i < candidates.length; i++) {
+        if (MediaRecorder.isTypeSupported(candidates[i])) return candidates[i];
+      }
+      return "";
+    }
+
+    async function handleGroqAudioClip(audioBlob, mimeType) {
+      if (status !== "active" || providerMode !== "groq") return;
+      if (!audioBlob || audioBlob.size < 1024) {
+        startGroqLiveListening();
+        return;
+      }
+
+      isThinkingTurn = true;
+      groqIsSpeechActive = false;
+      lastUserTranscript = "Transcribing your voice…";
+      notifyState();
+
+      var freshFrame = grabCurrentVideoFrameDataUrl() || groqLatestFrame;
+      if (!freshFrame) {
+        isThinkingTurn = false;
+        lastUserTranscript = "";
+        notifyState();
+        startGroqLiveListening();
+        return;
+      }
+      var prevFrame = groqReferenceFrame && groqReferenceFrame !== freshFrame ? groqReferenceFrame : null;
+
+      try {
+        var audioDataUrl = await blobToDataUrl(audioBlob);
+        var res = await API.submitGroqLiveScreenTurn({
+          audio_base64: audioDataUrl,
+          audio_mime_type: mimeType || audioBlob.type || "audio/webm",
+          current_frame_base64: freshFrame,
+          previous_frame_base64: prevFrame || undefined,
+          mime_type: "image/jpeg",
+          investigation_id: activeSessionOptions.investigationId || undefined,
+          current_question: activeSessionOptions.currentQuestion || undefined,
+          voice_lang: appState.voiceLang || "en-IN",
+          history: groqHistory.slice(-4),
+        });
+        if (status !== "active" || providerMode !== "groq") return;
+
+        var tx = (res && res.transcribed_text ? String(res.transcribed_text) : "").trim();
+        if (!tx || !(res && res.spoken_reply)) {
+          // Near-silent clip filtered out cleanly -> return to listening without interrupting user
+          isThinkingTurn = false;
+          lastUserTranscript = "";
+          notifyState();
+          startGroqLiveListening();
+          return;
+        }
+
+        if (/\b(stop sharing|stop screen sharing|exit live)\b/i.test(tx)) {
+          stop({ reason: "Live screen sharing stopped by voice command. Ordinary Voice Mode is active." });
+          return;
+        }
+
+        groqReferenceFrame = freshFrame;
+        groqLatestFrame = freshFrame;
+
+        var reply = String(res.spoken_reply).trim();
+        lastUserTranscript = tx;
+        groqHistory.push({ role: "user", text: tx });
+        groqHistory.push({ role: "assistant", text: reply });
+        if (groqHistory.length > 8) groqHistory = groqHistory.slice(-8);
+
+        isThinkingTurn = false;
+        lastAssistantTranscript = reply;
+        isModelSpeaking = true;
+        notifyState();
+
+        CluezyVoice.speakText(
+          reply,
+          function () {
+            isModelSpeaking = false;
+            notifyState();
+            if (status === "active" && providerMode === "groq") {
+              startGroqLiveListening();
+            }
+          },
+          true
+        );
+      } catch (err) {
+        isThinkingTurn = false;
+        isModelSpeaking = false;
+        lastUserTranscript = "";
+        if (err && (err.status === 429 || err.status === 503 || err.status === 502 || err.status === 504)) {
+          stopGroqRecognition();
+          if (frameTimer) {
+            clearInterval(frameTimer);
+            frameTimer = null;
+          }
+          try {
+            await connectGeminiLiveFallback(activeSessionOptions);
+            return;
+          } catch (_geminiErr) {
+            providerMode = "groq";
+            status = "active";
+            startGroqLocalFrameSampler();
+          }
+        }
+        lastError = "Live voice turn failed: " + ((err && err.message) || "Please try speaking again.");
+        notifyState();
+        if (status === "active" && providerMode === "groq") {
+          startGroqLiveListening();
+        }
+      }
+    }
+
+    function startGroqVadWhisperLoop() {
+      if (status !== "active" || providerMode !== "groq" || !micStream) return;
+      if (groqVadTimer) {
+        clearInterval(groqVadTimer);
+        groqVadTimer = null;
+      }
+
+      var AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx || typeof MediaRecorder === "undefined") {
+        startGroqWebSpeechListening();
+        return;
+      }
+
+      try {
+        if (!micAudioCtx || micAudioCtx.state === "closed") {
+          micAudioCtx = new AudioCtx();
+        }
+        if (micAudioCtx.state === "suspended") {
+          micAudioCtx.resume().catch(function () {});
+        }
+        if (!micSourceNode) {
+          micSourceNode = micAudioCtx.createMediaStreamSource(micStream);
+        }
+        groqAnalyser = micAudioCtx.createAnalyser();
+        groqAnalyser.fftSize = 1024;
+        micSourceNode.connect(groqAnalyser);
+        groqAnalyserData = new Float32Array(groqAnalyser.fftSize);
+        groqMicCaptureMode = "vad-whisper";
+      } catch (_ctxErr) {
+        startGroqWebSpeechListening();
+        return;
+      }
+
+      var recMime = pickSupportedRecorderMime();
+      var SPEECH_RMS_THRESHOLD = 0.018;
+      var SILENCE_END_MS = 1250;
+      var MAX_CLIP_MS = 14000;
+      var MIN_SPEECH_MS = 280;
+      var consecutiveLoudFrames = 0;
+
+      function beginRecordingUtterance() {
+        if (groqMediaRecorder && groqMediaRecorder.state === "recording") return;
+        groqRecordedChunks = [];
+        try {
+          groqMediaRecorder = recMime
+            ? new MediaRecorder(micStream, { mimeType: recMime })
+            : new MediaRecorder(micStream);
+          groqMediaRecorder.ondataavailable = function (ev) {
+            if (ev.data && ev.data.size > 0) {
+              groqRecordedChunks.push(ev.data);
+            }
+          };
+          groqMediaRecorder.start(250);
+          groqIsSpeechActive = true;
+          groqSpeechStartTs = Date.now();
+          groqLastLoudTs = groqSpeechStartTs;
+          lastUserTranscript = "Listening to your question…";
+          notifyState();
+        } catch (_mrErr) {
+          groqMediaRecorder = null;
+          groqIsSpeechActive = false;
+        }
+      }
+
+      function finishRecordingUtterance() {
+        if (!groqMediaRecorder || groqMediaRecorder.state === "inactive") return;
+        var recorderRef = groqMediaRecorder;
+        var durationMs = Date.now() - groqSpeechStartTs;
+        groqIsSpeechActive = false;
+        groqMediaRecorder = null;
+        if (groqVadTimer) {
+          clearInterval(groqVadTimer);
+          groqVadTimer = null;
+        }
+        recorderRef.onstop = function () {
+          var chunks = groqRecordedChunks.slice();
+          groqRecordedChunks = [];
+          if (durationMs < MIN_SPEECH_MS || chunks.length === 0) {
+            lastUserTranscript = "";
+            notifyState();
+            if (status === "active" && providerMode === "groq") {
+              startGroqLiveListening();
+            }
+            return;
+          }
+          var blob = new Blob(chunks, { type: recMime || "audio/webm" });
+          handleGroqAudioClip(blob, recMime || "audio/webm");
+        };
+        try {
+          recorderRef.stop();
+        } catch (_stopErr) {
+          if (status === "active" && providerMode === "groq") {
+            startGroqLiveListening();
+          }
+        }
+      }
+
+      var tickCounter = 0;
+      groqVadTimer = setInterval(function () {
+        if (status !== "active" || providerMode !== "groq" || isThinkingTurn || isModelSpeaking || !groqAnalyser) {
+          return;
+        }
+        groqAnalyser.getFloatTimeDomainData(groqAnalyserData);
+        var sumSq = 0;
+        for (var i = 0; i < groqAnalyserData.length; i++) {
+          var v = groqAnalyserData[i];
+          sumSq += v * v;
+        }
+        var rms = Math.sqrt(sumSq / groqAnalyserData.length);
+        groqMicLevel = Math.min(1, rms * 10);
+        var now = Date.now();
+
+        if (rms >= SPEECH_RMS_THRESHOLD) {
+          consecutiveLoudFrames++;
+          groqLastLoudTs = now;
+          if (!groqIsSpeechActive && consecutiveLoudFrames >= 2) {
+            beginRecordingUtterance();
+          }
+        } else {
+          consecutiveLoudFrames = 0;
+          if (groqIsSpeechActive && now - groqLastLoudTs >= SILENCE_END_MS) {
+            finishRecordingUtterance();
+            return;
+          }
+        }
+
+        if (groqIsSpeechActive && now - groqSpeechStartTs >= MAX_CLIP_MS) {
+          finishRecordingUtterance();
+          return;
+        }
+
+        // Refresh mic level bar smoothly (~5 Hz) without excessive full DOM redraws
+        tickCounter++;
+        if (tickCounter % 3 === 0) {
+          updateLiveMicMeterOnly(groqMicLevel, groqIsSpeechActive);
+        }
+      }, 65);
+    }
+
+    function updateLiveMicMeterOnly(level, hearing) {
+      try {
+        var docs = [document];
+        if (window.documentPictureInPicture && window.documentPictureInPicture.window && !window.documentPictureInPicture.window.closed) {
+          docs.push(window.documentPictureInPicture.window.document);
+        }
+        docs.forEach(function (d) {
+          var fill = d.getElementById("cluezy-fp-mic-meter-fill");
+          if (fill) {
+            fill.style.width = Math.max(4, Math.round(level * 100)) + "%";
+            fill.style.background = hearing ? "#16A34A" : "#94A3B8";
+          }
+        });
+      } catch (_e) {}
+    }
+
+    function startGroqWebSpeechListening() {
       if (status !== "active" || providerMode !== "groq" || isThinkingTurn || isModelSpeaking) return;
-      stopGroqRecognition();
       groqAccFinal = "";
       groqLiveInterim = "";
+      groqMicCaptureMode = "webspeech";
 
       var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition || null;
       if (!SpeechRec) return;
@@ -997,8 +1311,12 @@
         };
 
         groqRecognition.onerror = function (ev) {
-          if (ev && (ev.error === "not-allowed" || ev.error === "service-not-allowed")) {
+          if (!ev) return;
+          if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
             stop({ reason: "Microphone permission denied during Live Screen Assist." });
+          } else if (ev.error === "network") {
+            lastError = "Browser SpeechRecognition blocked on this browser. Allow mic access or type your question below.";
+            notifyState();
           }
         };
 
@@ -1011,16 +1329,32 @@
           }
           groqRestartTimer = setTimeout(function () {
             if (status === "active" && providerMode === "groq" && !isThinkingTurn && !isModelSpeaking) {
-              startGroqLiveListening();
+              startGroqWebSpeechListening();
             }
-          }, 350);
+          }, 400);
         };
 
         groqRecognition.start();
-      } catch (_recErr) {}
+      } catch (_recErr) {
+        groqRestartTimer = setTimeout(function () {
+          if (status === "active" && providerMode === "groq" && !isThinkingTurn && !isModelSpeaking) {
+            startGroqWebSpeechListening();
+          }
+        }, 500);
+      }
     }
 
-    function activateGroqLivePrimary(noticeText) {
+    function startGroqLiveListening() {
+      if (status !== "active" || providerMode !== "groq" || isThinkingTurn || isModelSpeaking) return;
+      stopGroqRecognition();
+      if (micStream && micStream.getAudioTracks().some(function (t) { return t.readyState === "live"; }) && typeof MediaRecorder !== "undefined") {
+        startGroqVadWhisperLoop();
+      } else {
+        startGroqWebSpeechListening();
+      }
+    }
+
+    async function activateGroqLivePrimary(noticeText, gestureWindow) {
       providerMode = "groq";
       status = "active";
       isThinkingTurn = false;
@@ -1029,12 +1363,41 @@
       groqReferenceFrame = null;
       groqHistory = [];
       lastError = null;
+
+      // Acquire real getUserMedia mic stream (works on HTTPS Vercel, Brave, Chrome, Edge, Firefox & across tabs/PiP!)
+      var mediaDevices =
+        (gestureWindow && gestureWindow.navigator && gestureWindow.navigator.mediaDevices) ||
+        navigator.mediaDevices;
+      if (mediaDevices && typeof mediaDevices.getUserMedia === "function" && typeof MediaRecorder !== "undefined") {
+        try {
+          micStream = await mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+            },
+          });
+        } catch (micErr) {
+          micStream = null;
+          lastError =
+            micErr && micErr.name === "NotAllowedError"
+              ? "Microphone permission denied. Allow mic access in your browser or type your question below."
+              : "Could not access microphone directly; trying browser speech fallback.";
+        }
+      }
+
       lastAssistantTranscript =
         noticeText ||
-        "Live screen sharing active (Groq Vision). Move between apps and ask 'What changed?' or 'Did that fix it?'.";
+        "Live screen sharing active (Groq Vision + Whisper mic). Move between apps and ask 'What changed?' or 'Did that fix it?'.";
       startGroqLocalFrameSampler();
       notifyState();
-      startGroqLiveListening();
+      // Small delay so suspended SpeechRecognition releases audio hardware cleanly before capture begins
+      setTimeout(function () {
+        if (status === "active" && providerMode === "groq") {
+          startGroqLiveListening();
+        }
+      }, 220);
     }
 
     async function connectGeminiLiveFallback(options) {
@@ -1478,12 +1841,11 @@
         captureVideo.srcObject = screenStream;
         await captureVideo.play();
 
-        var hasSpeechRec = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
-
-        // 2. PRIMARY: Groq Vision Live Mode (instant startup, free Groq key)
-        if (hasSpeechRec && options.preferProvider !== "gemini") {
-          activateGroqLivePrimary(
-            "Live screen sharing active (Groq Vision primary). Move between apps and ask 'What changed?' or 'Did that fix it?'."
+        // 2. PRIMARY: Groq Vision + Whisper Mic Live Mode (works across Brave/Chrome/Edge/Firefox & HTTPS PiP!)
+        if (options.preferProvider !== "gemini") {
+          await activateGroqLivePrimary(
+            "Live screen sharing active (Groq Vision + Whisper mic). Move between apps and ask 'What changed?' or 'Did that fix it?'.",
+            activeWin
           );
           return;
         }
@@ -1608,6 +1970,14 @@
         ".cluezy-fp-opt{background:#FFFFFF;border:1px solid #CBD5E1;border-radius:8px;padding:6px 10px;font-size:12px;font-weight:500;color:#13251E;cursor:pointer;}",
         ".cluezy-fp-opt:hover{border-color:#145C38;color:#145C38;background:#ECF6E8;}",
         ".cluezy-fp-transcript{font-size:12px;color:#334155;background:#F1F5F9;border-radius:8px;padding:8px 10px;line-height:1.4;min-height:34px;}",
+        ".cluezy-fp-mic-bar{display:none;align-items:center;gap:8px;font-size:11px;color:#475569;}",
+        ".cluezy-fp-mic-bar.visible{display:flex;}",
+        ".cluezy-fp-mic-track{flex:1;height:6px;background:#E2E8F0;border-radius:999px;overflow:hidden;}",
+        ".cluezy-fp-mic-fill{height:100%;width:6%;background:#94A3B8;border-radius:999px;transition:width 0.08s linear;}",
+        ".cluezy-fp-live-ask-row{display:none;gap:6px;align-items:center;}",
+        ".cluezy-fp-live-ask-row.visible{display:flex;}",
+        ".cluezy-fp-live-ask-input{flex:1;border:1px solid #CBD5E1;border-radius:8px;padding:6px 9px;font-size:12px;font-family:inherit;color:#13251E;background:#FFFFFF;}",
+        ".cluezy-fp-live-ask-btn{padding:6px 10px;border-radius:8px;border:1px solid #145C38;background:#145C38;color:#FFFFFF;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;}",
         ".cluezy-fp-notice{display:none;font-size:12px;line-height:1.4;padding:8px 10px;border-radius:8px;border:1px solid #CBD5E1;background:#FFFFFF;color:#334155;}",
         ".cluezy-fp-notice.visible{display:block;}",
         ".cluezy-fp-notice.error{background:#FEF2F2;border-color:#FECACA;color:#991B1B;}",
@@ -2036,6 +2406,13 @@
             fallbackLangOverride = "en-US";
             return;
           }
+          if (err === "network") {
+            vmErrorMessage = "Browser speech service blocked (common on Brave). Click Float → Start live screen sharing for Whisper mic, or use Chrome.";
+            setFloatingNotice("error", vmErrorMessage);
+            updateOverlayDOM();
+            updateFloatingPanelDOM();
+            return;
+          }
           if (err === "no-speech" || err === "aborted") {
             return;
           }
@@ -2437,7 +2814,15 @@
               '<button type="button" class="cluezy-fp-btn" id="cluezy-fp-discard-btn">Discard</button>' +
             '</div>' +
           '</div>' +
+          '<div class="cluezy-fp-mic-bar" id="cluezy-fp-mic-bar">' +
+            '<span>Mic</span>' +
+            '<div class="cluezy-fp-mic-track"><div class="cluezy-fp-mic-fill" id="cluezy-fp-mic-meter-fill"></div></div>' +
+          '</div>' +
           '<div class="cluezy-fp-transcript" id="cluezy-fp-transcript"></div>' +
+          '<div class="cluezy-fp-live-ask-row" id="cluezy-fp-live-ask-row">' +
+            '<input type="text" class="cluezy-fp-live-ask-input" id="cluezy-fp-live-ask-input" placeholder="Or type question (e.g. What changed?)…" />' +
+            '<button type="button" class="cluezy-fp-live-ask-btn" id="cluezy-fp-live-ask-btn">Ask</button>' +
+          '</div>' +
         '</div>' +
         '<div class="cluezy-fp-controls">' +
           '<div class="cluezy-fp-btn-row">' +
@@ -2558,6 +2943,31 @@
                 cmdCopyBtn.textContent = "Copy";
               }, 1500);
             }).catch(function () {});
+          }
+        });
+      }
+
+      var liveAskInput = root.querySelector("#cluezy-fp-live-ask-input");
+      var liveAskBtn = root.querySelector("#cluezy-fp-live-ask-btn");
+      function submitTypedLiveQuestion() {
+        if (!liveAskInput) return;
+        var q = (liveAskInput.value || "").trim();
+        if (!q) return;
+        liveAskInput.value = "";
+        CluezyLiveAssist.submitGroqSpokenQuestion(q);
+      }
+      if (liveAskBtn) {
+        liveAskBtn.addEventListener("click", function (e) {
+          e.stopPropagation();
+          submitTypedLiveQuestion();
+        });
+      }
+      if (liveAskInput) {
+        liveAskInput.addEventListener("keydown", function (e) {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            submitTypedLiveQuestion();
           }
         });
       }
@@ -2826,6 +3236,24 @@
           }
         } else {
           previewBox.classList.remove("visible");
+        }
+      }
+
+      // Live mic level meter + typed fallback row during Groq Live Screen Assist
+      var micBar = hostDoc.getElementById("cluezy-fp-mic-bar");
+      if (micBar) {
+        if (liveSnap.isActive && liveSnap.providerMode === "groq") {
+          micBar.classList.add("visible");
+        } else {
+          micBar.classList.remove("visible");
+        }
+      }
+      var liveAskRow = hostDoc.getElementById("cluezy-fp-live-ask-row");
+      if (liveAskRow) {
+        if (liveSnap.isActive && liveSnap.providerMode === "groq") {
+          liveAskRow.classList.add("visible");
+        } else {
+          liveAskRow.classList.remove("visible");
         }
       }
 
